@@ -216,28 +216,7 @@ def weekly_loss_check(current_weight_kg: float, planned_weekly_loss_kg: float) -
 
 
 # ---------------------------------------------------------------------------
-# 自测
+# 测试
 # ---------------------------------------------------------------------------
-
-if __name__ == "__main__":
-    # 示例：70 kg、175 cm、30 岁男性，中等活动量，减脂目标
-    tdee_res = calc_tdee(70, 175, 30, "male", "moderate", goal="cut")
-    print("=== TDEE ===")
-    print(asdict(tdee_res))
-
-    macros_res = calc_macros(70, tdee_res.target_kcal)
-    print("\n=== 宏量营养素 ===")
-    print(asdict(macros_res))
-
-    print("\n=== BMI / 安全减重 ===")
-    print(calc_bmi(70, 175))
-    print(weekly_loss_check(70, 0.5))
-
-    # 基本断言
-    bmr_m = calc_bmr_mifflin(70, 175, 30, "male")
-    assert bmr_m == 10 * 70 + 6.25 * 175 - 5 * 30 + 5
-    m = calc_macros(70, 2400)
-    assert m.protein_g == 126.0 and m.fat_g == 70.0
-    assert abs(m.carb_g - (2400 - 126 * 4 - 70 * 9) / 4) < 0.2
-    assert weekly_loss_check(70, 2.0)["ok"] is False
-    print("\nALL TESTS PASSED")
+# 自验证测试用例见 ../tests/test_metabolism.py（unittest）。
+# 开发约定：任何代码改动须先通过全部测试方可推送。
