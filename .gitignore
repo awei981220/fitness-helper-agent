@@ -19,3 +19,6 @@ data/
 Thumbs.db
 .vscode/
 .idea/
+
+# 无关的系统日志目录
+NVIDIA Corporation/
