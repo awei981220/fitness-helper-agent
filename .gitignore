@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 环境与密钥
+.env
+*.key
+
+# 数据与产物（用户个人数据不入库）
+data/
+*.xlsx
+*.csv
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
