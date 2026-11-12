@@ -1,0 +1,120 @@
+"""
+隔离性专项测试（1D，隔离防线的第五道：自动化兜底）
+
+覆盖：
+1. 接口审计：repository 所有公开函数必须带 user_id 参数（白名单除外）；
+2. 全数据面隔离：A 用户的任何数据对 B 用户不可见；
+3. 越权攻击尝试：按 id 直接访问他人资源必须被拒绝。
+
+运行方式（在项目根目录）：
+    python -m unittest tests.test_isolation -v
+"""
+
+import inspect
+import os
+import sys
+import tempfile
+import unittest
+from datetime import date
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from storage import repository as repo
+from storage.engine import init_db, reset_engine
+
+
+class IsolationTestBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        self.tmp.close()
+        self._old_url = os.environ.get("DATABASE_URL")
+        os.environ["DATABASE_URL"] = f"sqlite:///{self.tmp.name}"
+        reset_engine()
+        init_db()
+
+    def tearDown(self):
+        reset_engine()
+        if self._old_url is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = self._old_url
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.remove(self.tmp.name + suffix)
+            except OSError:
+                pass
+
+
+# 合法例外：
+# - get_user_by_username：认证流程按用户名查用户（登录前不知道 user_id）
+# - create_user：用户注册本身是"用户尚未存在"的操作，天然无 user_id
+_NO_USER_ID_WHITELIST = {"get_user_by_username", "create_user"}
+
+
+class TestInterfaceAudit(IsolationTestBase):
+    """第一道+第二道防线的自动化审计：接口层强制用户维度。"""
+
+    def test_all_public_functions_require_user_id(self):
+        offenders = []
+        for name, fn in inspect.getmembers(repo, inspect.isfunction):
+            if name.startswith("_") or name in _NO_USER_ID_WHITELIST:
+                continue
+            if fn.__module__ != "storage.repository":
+                continue
+            params = inspect.signature(fn).parameters
+            if "user_id" not in params:
+                offenders.append(name)
+        self.assertEqual(offenders, [],
+                         f"以下函数缺少 user_id 参数：{offenders}")
+
+
+class TestFullDataIsolation(IsolationTestBase):
+    """A 用户写入全类型数据，B 用户任何视角都不可见。"""
+
+    def setUp(self):
+        super().setUp()
+        self.alice = repo.create_user("alice", "h")
+        self.bob = repo.create_user("bob", "h")
+        d = date(2026, 11, 12)
+        # Alice 写满全数据面
+        repo.save_profile(self.alice, {"目标": "减脂"})
+        repo.upsert_checkin(self.alice, d, True, True, weight_kg=60.0)
+        repo.upsert_body_record(self.alice, d, weight_kg=60.0)
+        repo.create_plan(self.alice, {"week": 1})
+        repo.add_workout_log(self.alice, d, "深蹲", sets=[{"reps": 5}])
+        repo.add_memory_entry(self.alice, kind="preference", content="A的偏好")
+        self.sid = repo.create_session(self.alice)
+        repo.append_message(self.sid, self.alice, "user", "A的私密对话")
+
+    def test_bob_sees_nothing(self):
+        self.assertIsNone(repo.get_current_profile(self.bob))
+        self.assertEqual(repo.list_checkins(self.bob), [])
+        self.assertEqual(repo.list_body_records(self.bob), [])
+        self.assertIsNone(repo.get_active_plan(self.bob))
+        self.assertEqual(repo.list_user_sessions(self.bob), [])
+        self.assertEqual(repo.list_memory_entries(self.bob), [])
+
+    def test_alice_sees_her_own(self):
+        self.assertIsNotNone(repo.get_current_profile(self.alice))
+        self.assertEqual(len(repo.list_checkins(self.alice)), 1)
+        self.assertEqual(len(repo.list_messages(self.sid, self.alice)), 1)
+
+    def test_direct_id_attacks_denied(self):
+        d = date(2026, 11, 12)
+        # 用猜测/遍历 id 的方式尝试触碰他人资源
+        with self.assertRaises((PermissionError, ValueError)):
+            repo.list_messages(self.sid, self.bob)          # 他人会话
+        with self.assertRaises(PermissionError):
+            repo.append_message(self.sid, self.bob, "user", "注入")
+        # 注入失败后会话未被污染
+        self.assertEqual(len(repo.list_messages(self.sid, self.alice)), 1)
+
+    def test_checkin_upsert_for_bob_does_not_touch_alice(self):
+        d = date(2026, 11, 12)
+        repo.upsert_checkin(self.bob, d, False, False)
+        alice_checkin = repo.list_checkins(self.alice)[0]
+        self.assertTrue(alice_checkin["workout_done"])  # Alice 数据原样
+
+
+if __name__ == "__main__":
+    unittest.main()

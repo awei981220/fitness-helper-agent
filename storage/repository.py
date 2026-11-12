@@ -5,7 +5,7 @@ storage/repository.py —— 数据访问层（第二道隔离防线：接口强
 - 每个方法强制 user_id 参数；本类不提供任何"不带用户维度"的查询；
 - 按主键 id 访问前必须校验归属（ownership check），跨用户访问抛 PermissionError；
 - 写操作全部走 session_scope 短事务；upsert 幂等（用户+日期唯一约束），
-  并发下"先更新、插不进则改更新"策略保证不丢不重；
+  并发下"先更新、撞约束则改更新"重试策略保证不丢不重；
 - 本文件不 import langchain 等任何框架。
 """
 
@@ -14,6 +14,7 @@ from __future__ import annotations
 from datetime import date, datetime
 
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 
 from storage.engine import session_scope
 from storage.models import (
@@ -94,20 +95,37 @@ def list_profile_history(user_id: int) -> list[dict]:
 # 身体指标（幂等 upsert）
 # ---------------------------------------------------------------------------
 
+def _idempotent_upsert(model, user_id: int, date_field: str,
+                       date_value: date, values: dict) -> None:
+    """按 (user_id, date) 幂等写入：先更新；无行则插入；
+    并发下两个线程同时"无行→插入"会撞唯一约束（IntegrityError），
+    此时回滚并改为更新——保证不丢不重、调用方无感知。"""
+    with session_scope() as s:
+        result = s.execute(
+            update(model)
+            .where(getattr(model, "user_id") == user_id,
+                   getattr(model, date_field) == date_value)
+            .values(**values))
+        if result.rowcount == 0:
+            s.add(model(user_id=user_id, **{date_field: date_value}, **values))
+            s.flush()
+
+
 def upsert_body_record(user_id: int, record_date: date, weight_kg: float,
                        body_fat_pct: float | None = None,
                        waist_cm: float | None = None) -> None:
     values = {"weight_kg": weight_kg, "body_fat_pct": body_fat_pct,
               "waist_cm": waist_cm}
-    with session_scope() as s:
-        result = s.execute(
-            update(BodyRecord)
-            .where(BodyRecord.user_id == user_id,
-                   BodyRecord.record_date == record_date)
-            .values(**values))
-        if result.rowcount == 0:
-            s.add(BodyRecord(user_id=user_id, record_date=record_date, **values))
-            s.flush()  # 并发撞唯一约束会在此抛错，由上层重试
+    try:
+        _idempotent_upsert(BodyRecord, user_id, "record_date",
+                           record_date, values)
+    except IntegrityError:
+        with session_scope() as s:
+            s.execute(
+                update(BodyRecord)
+                .where(BodyRecord.user_id == user_id,
+                       BodyRecord.record_date == record_date)
+                .values(**values))
 
 
 def list_body_records(user_id: int, days: int | None = None) -> list[dict]:
@@ -176,15 +194,16 @@ def upsert_checkin(user_id: int, checkin_date: date, workout_done: bool,
                    note: str | None = None) -> None:
     values = {"workout_done": workout_done, "diet_followed": diet_followed,
               "weight_kg": weight_kg, "note": note}
-    with session_scope() as s:
-        result = s.execute(
-            update(Checkin)
-            .where(Checkin.user_id == user_id,
-                   Checkin.checkin_date == checkin_date)
-            .values(**values))
-        if result.rowcount == 0:
-            s.add(Checkin(user_id=user_id, checkin_date=checkin_date, **values))
-            s.flush()
+    try:
+        _idempotent_upsert(Checkin, user_id, "checkin_date",
+                           checkin_date, values)
+    except IntegrityError:
+        with session_scope() as s:
+            s.execute(
+                update(Checkin)
+                .where(Checkin.user_id == user_id,
+                       Checkin.checkin_date == checkin_date)
+                .values(**values))
 
 
 def list_checkins(user_id: int, days: int | None = None) -> list[dict]:
