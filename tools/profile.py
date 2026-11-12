@@ -14,9 +14,6 @@
 
 from dataclasses import dataclass, field, asdict
 from typing import Optional
-import json
-import os
-
 # ---------------------------------------------------------------------------
 # 枚举定义
 # ---------------------------------------------------------------------------
@@ -194,20 +191,17 @@ def goal_to_calc_params(p: Profile) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 持久化
+# 序列化（持久化职责在 storage/ 模块，本层只做对象 ↔ dict 的纯转换）
 # ---------------------------------------------------------------------------
 
-def save_profile(p: Profile, path: str) -> str:
-    """保存档案为 JSON，返回文件路径。data/ 目录在 .gitignore 中，不会入库。"""
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(asdict(p), f, ensure_ascii=False, indent=2)
-    return path
+def profile_to_dict(p: Profile) -> dict:
+    """档案 → 可 JSON 化的 dict（供 storage 存入 profile_json 列）。"""
+    return asdict(p)
 
 
-def load_profile(path: str) -> Profile:
-    with open(path, "r", encoding="utf-8") as f:
-        return Profile(**json.load(f))
+def profile_from_dict(d: dict) -> Profile:
+    """dict → 档案（从 storage 读取后还原）。"""
+    return Profile(**d)
 
 
 # ---------------------------------------------------------------------------

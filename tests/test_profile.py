@@ -10,13 +10,12 @@ tools/profile.py 单元测试
 import unittest
 import sys
 import os
-import shutil
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from tools.profile import (
     Profile, validate_profile, check_safety_redline,
-    goal_to_calc_params, save_profile, load_profile,
+    goal_to_calc_params, profile_to_dict, profile_from_dict,
 )
 
 
@@ -117,26 +116,29 @@ class TestGoalMapping(unittest.TestCase):
         self.assertEqual(params["calc_goal"], "maintain")
 
 
-class TestPersistence(unittest.TestCase):
-    def setUp(self):
-        os.makedirs("data", exist_ok=True)
-        self.path = "data/_unittest_profile.json"
-
-    def tearDown(self):
-        shutil.rmtree("data", ignore_errors=True)
+class TestSerialization(unittest.TestCase):
+    """对象 ↔ dict 往返（持久化职责在 storage/，本层只测纯序列化）。"""
 
     def test_roundtrip(self):
-        p = make_good_profile(secondary_goal="力量提升")
-        save_profile(p, self.path)
-        loaded = load_profile(self.path)
-        self.assertEqual(loaded.primary_goal, "减脂")
+        p = make_good_profile(secondary_goal="力量提升", body_fat_pct=18)
+        d = profile_to_dict(p)
+        self.assertIsInstance(d, dict)
+        self.assertEqual(d["primary_goal"], "减脂")
+
+        loaded = profile_from_dict(d)
         self.assertEqual(loaded.secondary_goal, "力量提升")
         self.assertEqual(loaded.age, 30)
+        self.assertEqual(loaded.body_fat_pct, 18)
 
-    def test_loaded_profile_still_valid(self):
+    def test_roundtrip_still_valid(self):
         p = make_good_profile(body_fat_pct=18)
-        save_profile(p, self.path)
-        self.assertEqual(validate_profile(load_profile(self.path)), [])
+        self.assertEqual(validate_profile(profile_from_dict(profile_to_dict(p))), [])
+
+    def test_dict_is_jsonable(self):
+        """序列化结果必须可被 json  dumps（storage 的 JSON 列依赖这一点）。"""
+        import json
+        d = profile_to_dict(make_good_profile())
+        self.assertEqual(json.loads(json.dumps(d, ensure_ascii=False)), d)
 
 
 if __name__ == "__main__":
