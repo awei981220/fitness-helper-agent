@@ -1,0 +1,10 @@
+# 后端依赖（阶段 1：数据地基）
+SQLAlchemy>=2.0,<3.0        # ORM + 双引擎（SQLite 开发 / PostgreSQL 生产）
+python-dotenv>=1.0        # .env 环境变量加载
+
+# —— 阶段 2 起追加 ——
+# langchain-core>=0.3
+# langchain>=0.3
+# langchain-openai>=0.2
+# fastapi>=0.110
+# uvicorn[standard]>=0.29
