@@ -74,7 +74,7 @@ def get_current_profile(user_id: int) -> dict | None:
         row = s.execute(
             select(UserProfile)
             .where(UserProfile.user_id == user_id, UserProfile.is_current.is_(True))
-            .order_by(UserProfile.created_at.desc())
+            .order_by(UserProfile.id.desc())  # 主键单调，避免同秒时间戳排序歧义
         ).scalars().first()
         return row.profile_json if row else None
 
@@ -84,7 +84,7 @@ def list_profile_history(user_id: int) -> list[dict]:
         rows = s.execute(
             select(UserProfile)
             .where(UserProfile.user_id == user_id)
-            .order_by(UserProfile.created_at.desc())
+            .order_by(UserProfile.id.desc())  # 主键单调，避免同秒时间戳排序歧义
         ).scalars().all()
         return [{"version": r.schema_version, "is_current": r.is_current,
                  "created_at": r.created_at, "profile": r.profile_json}
@@ -265,7 +265,7 @@ def list_user_sessions(user_id: int) -> list[dict]:
         rows = s.execute(
             select(ConversationSession)
             .where(ConversationSession.user_id == user_id)
-            .order_by(ConversationSession.started_at.desc())).scalars().all()
+            .order_by(ConversationSession.id.desc())).scalars().all()  # 主键排序，避免同秒歧义
         return [{"session_id": r.id, "started_at": r.started_at,
                  "ended_at": r.ended_at, "summary": r.summary} for r in rows]
 
@@ -293,7 +293,7 @@ def list_memory_entries(user_id: int, kind: str | None = None,
         if not include_superseded:
             # superseded_by IS NULL 表示仍有效；被作废的条目通过 superseded_by 链可溯
             q = q.where(MemoryEntry.superseded_by.is_(None))
-        rows = s.execute(q.order_by(MemoryEntry.updated_at.desc())).scalars().all()
+        rows = s.execute(q.order_by(MemoryEntry.id.desc())).scalars().all()  # 主键排序，避免同秒歧义
         return [{"id": r.id, "kind": r.kind, "content": r.content,
                  "source": r.source, "confidence": r.confidence,
                  "superseded_by": r.superseded_by,
