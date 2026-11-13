@@ -11,14 +11,16 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # 支持单模块运行（R-1A-15）
 
 from sqlalchemy import inspect
 
-from storage.engine import get_engine, init_db, reset_engine, session_scope
+from storage.engine import get_engine, init_db, session_scope
 from storage.models import (
     Base, User, UserProfile, BodyRecord, WorkoutPlan, WorkoutLog,
     Checkin, ConversationSession, Message, MemoryEntry,
 )
+from _support import reset_engine
 
 ALL_TABLES = {
     "users", "user_profiles", "body_records", "workout_plans",
@@ -77,12 +79,13 @@ class TestSchema(StorageTestBase):
 class TestEngine(StorageTestBase):
     def test_sqlite_wal_and_foreign_keys_enabled(self):
         with session_scope(self.url) as s:
-            mode = s.execute(__import__("sqlalchemy").text(
-                "PRAGMA journal_mode")).scalar()
-            fk = s.execute(__import__("sqlalchemy").text(
-                "PRAGMA foreign_keys")).scalar()
+            text = __import__("sqlalchemy").text
+            mode = s.execute(text("PRAGMA journal_mode")).scalar()
+            fk = s.execute(text("PRAGMA foreign_keys")).scalar()
+            busy = s.execute(text("PRAGMA busy_timeout")).scalar()
         self.assertEqual(mode.lower(), "wal")
         self.assertEqual(fk, 1)
+        self.assertEqual(busy, 5000)  # R-1A-07：busy_timeout 显式断言
 
     def test_session_scope_commit_and_rollback(self):
         with session_scope(self.url) as s:

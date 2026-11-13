@@ -6,6 +6,9 @@
 2. 同用户并发写不同日期：全部落库；
 3. 同用户并发写同一日期（最严苛）：无异常、恰好一行、值为某次合法写入。
 
+说明（R-1A-06）：线程用例在 pool_size=1 下实际串行化 SQLite 写入，验证的是
+"重试收敛"语义而非真实并行竞争；真实多进程竞争用例归 1A-PG（Postgres）。
+
 运行方式（在项目根目录）：
     python -m unittest tests.test_concurrency -v
 """
@@ -18,9 +21,11 @@ import unittest
 from datetime import date, timedelta
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # 支持单模块运行（R-1A-15）
 
 from storage import repository as repo
-from storage.engine import init_db, reset_engine
+from storage.engine import init_db
+from _support import reset_engine
 
 
 class ConcurrencyTestBase(unittest.TestCase):

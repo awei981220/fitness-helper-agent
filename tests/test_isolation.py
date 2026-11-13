@@ -18,10 +18,12 @@ import unittest
 from datetime import date
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # 支持单模块运行（R-1A-15）
 
 from storage import repository as repo
-from storage.engine import init_db, reset_engine
+from storage.engine import init_db
 from storage.errors import NotFoundError
+from _support import reset_engine
 
 
 class IsolationTestBase(unittest.TestCase):

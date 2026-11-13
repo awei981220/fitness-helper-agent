@@ -107,5 +107,25 @@ class TestDowngrade(MigrationTestBase):
         engine.dispose()
 
 
+class TestPercentEncodedUrl(MigrationTestBase):
+    def test_percent_in_database_url_migrates(self):
+        """R-1A-03：DATABASE_URL 含百分号编码（如密码 %40）时迁移可执行。
+
+        回归点：env.py 经 ConfigParser 写 ini，未转义的 % 会抛插值 ValueError。
+        """
+        raw = os.path.join(os.path.dirname(self.tmp.name), "p%40ss.db")
+        os.environ["DATABASE_URL"] = f"sqlite:///{raw}"
+        self.upgrade()
+        decoded = raw.replace("%40", "@")  # URL 解码后的真实文件
+        engine = create_engine(f"sqlite:///{decoded}")
+        self.assertIn("users", inspect(engine).get_table_names())
+        engine.dispose()
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.remove(decoded + suffix)
+            except OSError:
+                pass
+
+
 if __name__ == "__main__":
     unittest.main()
