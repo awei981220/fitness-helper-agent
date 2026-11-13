@@ -17,6 +17,10 @@
 运行方式（在项目根目录）：
     set TEST_POSTGRES_URL=postgresql+psycopg://postgres:postgres@localhost:5432/fitness_test
     .venv/Scripts/python.exe -m unittest tests.test_postgres -v
+
+注意（R-1A-24）：多进程用例（TestPgMultiprocessRace）依赖 multiprocessing 命名管道，
+受限沙箱（只读/workspace-write）下会报 PermissionError [WinError 5]；
+审查会话需全权限运行才能得到本文件全绿（其余 6 条不受限）。
 """
 
 import os
@@ -87,25 +91,29 @@ def _mp_init(url: str) -> None:
 
 
 def _mp_upsert(args):
-    """worker：并发首写打卡。返回 None 或 "异常类型: 信息"。"""
+    """worker：并发首写打卡。返回 (pid, 重试次数, None 或 "异常类型: 信息")。"""
     i, uid = args
-    try:
-        repo.upsert_checkin(uid, date(2026, 11, 12), True, True,
-                            note=f"mp-{i}", factory=_worker_factory)
-        return None
-    except Exception as e:  # noqa: BLE001 —— 跨进程回传错误描述
-        return f"{type(e).__name__}: {e}"
+    with mock.patch.object(repo, "_retry_update_after_unique_conflict",
+                           wraps=repo._retry_update_after_unique_conflict
+                           ) as retry_spy:
+        try:
+            repo.upsert_checkin(uid, date(2026, 11, 12), True, True,
+                                note=f"mp-{i}", factory=_worker_factory)
+            return (os.getpid(), retry_spy.call_count, None)
+        except Exception as e:  # noqa: BLE001 —— 跨进程回传错误描述
+            return (os.getpid(), retry_spy.call_count,
+                    f"{type(e).__name__}: {e}")
 
 
 def _mp_supersede(args):
-    """worker：并发作废同一记忆条目。返回 None 或 "异常类型: 信息"。"""
+    """worker：并发作废同一记忆条目。返回 (pid, None 或 "异常类型: 信息")。"""
     i, uid, old_id = args
     try:
         repo.supersede_memory(uid, old_id, f"mp-v2-{i}",
                               factory=_worker_factory)
-        return None
+        return (os.getpid(), None)
     except Exception as e:  # noqa: BLE001
-        return f"{type(e).__name__}: {e}"
+        return (os.getpid(), f"{type(e).__name__}: {e}")
 
 
 @unittest.skipUnless(PG_AVAILABLE or REQUIRED, PG_SKIP_REASON)
@@ -122,10 +130,17 @@ class PostgresTestBase(unittest.TestCase):
         # repository 用例依赖表结构（迁移用例除外，它们走 Alembic 建表）
         if not isinstance(self, TestPgMigration):
             Base.metadata.create_all(self.factory.engine)
-            # R-1A-17：预热连接池。冷建连会把线程串行化，SQL 层无真实竞争，
-            # 用例将退化为串行回归（实测冷池 20 轮 0 次重试，预热后每轮 3 次）。
-            for _ in range(self.THREADS):
-                self.factory.engine.connect().close()
+            # R-1A-17/23：预热 THREADS 条热连接。必须"同时持有再统一 close"——
+            # 顺序 connect().close() 不会积连接（实测池中仅 0~1 条），其余线程
+            # 在竞争窗口内现建连、起跑落后，SQL 层仍串行。
+            conns = [self.factory.engine.connect()
+                     for _ in range(self.THREADS)]
+            for c in conns:
+                c.close()
+            # 池深度自检：预热必须真实达成 THREADS 条热连接
+            self.assertGreaterEqual(
+                self.factory.engine.pool.checkedin(), self.THREADS,
+                "预热未达成 THREADS 条热连接（池深度自检失败）")
 
     def tearDown(self):
         if PG_AVAILABLE:
@@ -338,13 +353,32 @@ class TestPgMultiprocessRace(PostgresTestBase):
     def test_mp_first_write_converges_to_one_row(self):
         from concurrent.futures import ProcessPoolExecutor
         uid = self.make_user()
-        with ProcessPoolExecutor(max_workers=self.THREADS,
-                                 initializer=_mp_init,
-                                 initargs=(TEST_POSTGRES_URL,)) as ex:
-            results = list(ex.map(_mp_upsert, [(i, uid)
-                                               for i in range(self.THREADS)]))
-        self.assertEqual([r for r in results if r], [],
-                         f"多进程首写必须全部成功: {results}")
+        d = date(2026, 11, 12)
+        # 确定性竞争（R-1A-25）：父进程占用者先插入未提交首写，子进程 INSERT 全部
+        # 阻塞；提交后落入唯一冲突重试——重试计数断言因此确定而非概率性
+        blocker = self.factory.sessionmaker()
+        blocker.add(Checkin(user_id=uid, checkin_date=d, workout_done=True,
+                            diet_followed=True))
+        blocker.flush()
+        try:
+            with ProcessPoolExecutor(max_workers=self.THREADS,
+                                     initializer=_mp_init,
+                                     initargs=(TEST_POSTGRES_URL,)) as ex:
+                futures = [ex.submit(_mp_upsert, (i, uid))
+                           for i in range(self.THREADS)]
+                time.sleep(2.5)  # 等子进程全部撞上未提交行
+                blocker.commit()
+                results = [f.result() for f in futures]
+        finally:
+            blocker.close()
+        pids = {r[0] for r in results}
+        retries = sum(r[1] for r in results)
+        errors = [r[2] for r in results if r[2]]
+        self.assertGreaterEqual(len(pids), 2,  # R-1A-25：进程多样性防退化
+                                f"多进程用例必须真实多进程: {results}")
+        self.assertEqual(errors, [], f"多进程首写必须全部成功: {results}")
+        self.assertGreaterEqual(retries, 1,  # R-1A-25：重试路径确实发生
+                                "多进程首写必须真实触发唯一冲突重试")
         rows = repo.list_checkins(uid, factory=self.factory)
         self.assertEqual(len(rows), 1, "多进程首写必须收敛为一行")
         self.assertIn(rows[0]["note"],
@@ -360,9 +394,12 @@ class TestPgMultiprocessRace(PostgresTestBase):
                                  initargs=(TEST_POSTGRES_URL,)) as ex:
             results = list(ex.map(
                 _mp_supersede, [(i, uid, old_id) for i in range(self.THREADS)]))
-        winners = [r for r in results if r is None]
+        pids = {r[0] for r in results}
+        self.assertGreaterEqual(len(pids), 2,  # R-1A-25：进程多样性防退化
+                                f"多进程用例必须真实多进程: {results}")
+        winners = [r for r in results if r[1] is None]
         conflicts = [r for r in results
-                     if r and r.startswith("ConflictError")]
+                     if r[1] and r[1].startswith("ConflictError")]
         self.assertEqual(len(winners), 1, f"多进程作废必须恰好一个胜出: {results}")
         self.assertEqual(len(conflicts), self.THREADS - 1)
         active = repo.list_memory_entries(uid, factory=self.factory)
