@@ -74,7 +74,11 @@ class MemoryManager:
         return entry_id
 
     def get_context(self, user_id: int, session_id: int) -> list[dict]:
-        """返回会话消息序列（归属校验在 storage 层，越权抛 PermissionError）。"""
+        """返回会话消息序列。
+
+        归属校验在 storage 层：会话不存在或属于他人时统一抛 NotFoundError
+        （同文案，防止枚举会话是否存在，B1-2/R-1A-09）。
+        """
         return repo.list_messages(session_id, user_id)
 
     # ------------------------------------------------------------------

@@ -21,6 +21,7 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
 
 from storage.models import Base
 
@@ -58,10 +59,15 @@ class EngineFactory:
         self.url = url or get_database_url()
         kwargs: dict = {"pool_pre_ping": True}
         if self.url.startswith("sqlite"):
-            # SQLite：单写者模型，连接池保持小而确定
-            kwargs["pool_size"] = 1
-            kwargs["max_overflow"] = 0
             kwargs["connect_args"] = {"check_same_thread": False}
+            if self._is_memory_sqlite():
+                # 内存库（R-1A-02）：SingletonThreadPool 不接受 pool_size/max_overflow，
+                # 用 StaticPool 保证跨连接共享同一块内存数据
+                kwargs["poolclass"] = StaticPool
+            else:
+                # 文件库：单写者模型，连接池保持小而确定
+                kwargs["pool_size"] = 1
+                kwargs["max_overflow"] = 0
         else:
             # PostgreSQL：生产起步配置
             kwargs["pool_size"] = 5
@@ -80,6 +86,14 @@ class EngineFactory:
             url.get_backend_name() == "sqlite"
             and url.database is not None
             and url.database != ":memory:"
+        )
+
+    def _is_memory_sqlite(self) -> bool:
+        """是否为内存型 SQLite（sqlite:// 或 :memory:，R-1A-02/B1-6）。"""
+        url = make_url(self.url)
+        return (
+            url.get_backend_name() == "sqlite"
+            and (url.database is None or url.database == ":memory:")
         )
 
 
@@ -129,11 +143,3 @@ def session_scope(url: str | None = None, factory: EngineFactory | None = None) 
         raise
     finally:
         session.close()
-
-
-def reset_engine() -> None:
-    """测试专用：销毁全部缓存工厂，强制下次 get_factory 重建。"""
-    with _factories_lock:
-        for f in _factories.values():
-            f.dispose()
-        _factories.clear()

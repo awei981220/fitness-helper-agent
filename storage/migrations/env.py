@@ -28,7 +28,10 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-config.set_main_option("sqlalchemy.url", get_database_url())
+# ConfigParser 会对值做 % 插值：DATABASE_URL 中百分号编码的密码（如 %40）
+# 必须先转义为 %%，否则 set_main_option 直接抛 ValueError（R-1A-03）。
+config.set_main_option("sqlalchemy.url",
+                       get_database_url().replace("%", "%%"))
 
 target_metadata = Base.metadata
 
