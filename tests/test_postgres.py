@@ -6,13 +6,13 @@
 2. B1-4 Postgres 并发作废：多线程竞争同一记忆条目 → 恰好一个胜出，
    其余 ConflictError，无双有效、留痕链完整（Postgres 行锁路径）；
 3. B1-1 Postgres 真并行首写：多连接同时"无行→插入"撞唯一约束 → 重试 UPDATE
-   收敛为一行（真实并发连接，非 SQLite 串行化）。
-
-说明：save_profile/create_plan 的并发唯一约束（is_current/active 各至多一行）
-归 1B/B1-3（部分唯一索引 + 乐观锁），不在本批；该缺陷已实测确认并记入进展记录。
+   收敛为一行，且断言重试真实发生（R-1A-17：预热池 + Barrier 起跑）；
+4. 多进程并发（§3 B1-9.5）：ProcessPoolExecutor + 模块级 worker，每进程独立
+   engine，覆盖首写与作废两个面（R-1A-18）。
 
 运行前提：环境变量 TEST_POSTGRES_URL 存在（见 tests/docker-compose.postgres.yml），
-否则全部 skip 并明确标记"1A-PG pending（不得算绿）"。
+否则全部 skip 并明确标记"1A-PG pending（不得算绿）"；置 TEST_POSTGRES_REQUIRED=1
+时不可用则直接 fail 而非 skip（R-1A-20，供 CI 门禁使用）。
 
 运行方式（在项目根目录）：
     set TEST_POSTGRES_URL=postgresql+psycopg://postgres:postgres@localhost:5432/fitness_test
@@ -22,8 +22,10 @@
 import os
 import sys
 import threading
+import time
 import unittest
 from datetime import date
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -33,12 +35,17 @@ import psycopg  # noqa: E402
 from storage import repository as repo  # noqa: E402
 from storage.engine import EngineFactory  # noqa: E402
 from storage.errors import ConflictError  # noqa: E402
+from storage.models import Base, Checkin  # noqa: E402
+from sqlalchemy.engine.url import make_url  # noqa: E402
 
 TEST_POSTGRES_URL = os.environ.get("TEST_POSTGRES_URL")
 
-# psycopg 原生连接串不接受 SQLAlchemy 方言后缀（+psycopg），探测/重置时剥掉
+# psycopg 原生连接串不接受 SQLAlchemy 方言后缀（+psycopg），裸连时剥掉
 PSYCOPG_URL = (TEST_POSTGRES_URL or "").replace(
     "postgresql+psycopg://", "postgresql://", 1)
+
+# R-1A-20：置位时 PG 不可用必须 fail（CI 门禁），否则 skip（本地开发）
+REQUIRED = os.environ.get("TEST_POSTGRES_REQUIRED", "").lower() in ("1", "true", "yes")
 
 PG_AVAILABLE = False
 PG_SKIP_REASON = "1A-PG pending：未设置 TEST_POSTGRES_URL（不得算绿）"
@@ -52,39 +59,90 @@ if TEST_POSTGRES_URL:
 
 
 def _reset_schema(url: str) -> None:
-    """每个用例前重建 public schema，保证隔离（全新测试库，无旧数据）。"""
-    with psycopg.connect(PSYCOPG_URL, autocommit=True) as c:
+    """每个用例前重建 public schema，保证隔离（全新测试库，无旧数据）。
+
+    安全防护（R-1A-19）：只允许操作库名以 "_test" 结尾的库，防止
+    TEST_POSTGRES_URL 误配时清空正式库；多会话并行请使用各自 <name>_<pid> 库。
+    """
+    db = make_url(url).database or ""
+    if not db.endswith("_test"):
+        raise RuntimeError(f"拒绝操作非测试库（库名须以 _test 结尾）: {db!r}")
+    with psycopg.connect(url.replace("postgresql+psycopg://", "postgresql://", 1),
+                         autocommit=True) as c:
         c.execute("DROP SCHEMA public CASCADE")
         c.execute("CREATE SCHEMA public")
 
 
-@unittest.skipUnless(PG_AVAILABLE, PG_SKIP_REASON)
+# ---------------------------------------------------------------------------
+# 多进程 worker（§3 B1-9.5/R-1A-18）：模块级函数，每进程独立 engine
+# ---------------------------------------------------------------------------
+
+_worker_factory: EngineFactory | None = None
+
+
+def _mp_init(url: str) -> None:
+    """子进程初始化：各自建独立 EngineFactory（不经父进程全局缓存）。"""
+    global _worker_factory
+    _worker_factory = EngineFactory(url)
+
+
+def _mp_upsert(args):
+    """worker：并发首写打卡。返回 None 或 "异常类型: 信息"。"""
+    i, uid = args
+    try:
+        repo.upsert_checkin(uid, date(2026, 11, 12), True, True,
+                            note=f"mp-{i}", factory=_worker_factory)
+        return None
+    except Exception as e:  # noqa: BLE001 —— 跨进程回传错误描述
+        return f"{type(e).__name__}: {e}"
+
+
+def _mp_supersede(args):
+    """worker：并发作废同一记忆条目。返回 None 或 "异常类型: 信息"。"""
+    i, uid, old_id = args
+    try:
+        repo.supersede_memory(uid, old_id, f"mp-v2-{i}",
+                              factory=_worker_factory)
+        return None
+    except Exception as e:  # noqa: BLE001
+        return f"{type(e).__name__}: {e}"
+
+
+@unittest.skipUnless(PG_AVAILABLE or REQUIRED, PG_SKIP_REASON)
 class PostgresTestBase(unittest.TestCase):
     """注入独立 EngineFactory（不经全局缓存），每个用例重置 schema。"""
 
     THREADS = 4
 
     def setUp(self):
+        if not PG_AVAILABLE:
+            self.fail(f"TEST_POSTGRES_REQUIRED 已置位但 Postgres 不可用：{PG_SKIP_REASON}")
         _reset_schema(TEST_POSTGRES_URL)
         self.factory = EngineFactory(TEST_POSTGRES_URL)
         # repository 用例依赖表结构（迁移用例除外，它们走 Alembic 建表）
         if not isinstance(self, TestPgMigration):
-            from storage.models import Base
             Base.metadata.create_all(self.factory.engine)
+            # R-1A-17：预热连接池。冷建连会把线程串行化，SQL 层无真实竞争，
+            # 用例将退化为串行回归（实测冷池 20 轮 0 次重试，预热后每轮 3 次）。
+            for _ in range(self.THREADS):
+                self.factory.engine.connect().close()
 
     def tearDown(self):
-        self.factory.dispose()
+        if PG_AVAILABLE:
+            self.factory.dispose()
 
     def make_user(self, username="alice") -> int:
         return repo.create_user(username, password_hash="h",
                                 factory=self.factory)
 
     def run_threads(self, fn):
-        """并行执行 fn(i)，收集 (异常类型, 异常) 元组；返回按线程顺序的结果。"""
+        """Barrier 起跑（R-1A-17）并行执行 fn(i)，收集异常；任何异常即测试失败。"""
         results = [None] * self.THREADS
+        barrier = threading.Barrier(self.THREADS)
 
         def guard(i):
             try:
+                barrier.wait(timeout=10)
                 fn(i)
             except Exception as e:  # noqa: BLE001 —— 测试需要收集一切异常
                 results[i] = e
@@ -95,7 +153,8 @@ class PostgresTestBase(unittest.TestCase):
             t.start()
         for t in threads:
             t.join()
-        return results
+        for e in results:
+            self.assertIsNone(e, f"并发执行出现异常: {e!r}")
 
 
 class TestPgMigration(PostgresTestBase):
@@ -118,17 +177,21 @@ class TestPgMigration(PostgresTestBase):
         from alembic import command
         command.downgrade(self._alembic_cfg(), revision)
 
-    def test_fresh_schema_upgrade_creates_all_tables(self):
-        from sqlalchemy import create_engine, inspect
+    def _run_with_db_url(self, action):
+        """迁移用例临时把 DATABASE_URL 指向 PG，finally 恢复（防环境污染）。"""
         old = os.environ.get("DATABASE_URL")
-        os.environ["DATABASE_URL"] = TEST_POSTGRES_URL  # env.py 经 get_database_url 读取
+        os.environ["DATABASE_URL"] = TEST_POSTGRES_URL
         try:
-            self._upgrade()
+            action()
         finally:
             if old is None:
                 os.environ.pop("DATABASE_URL", None)
             else:
                 os.environ["DATABASE_URL"] = old
+
+    def test_fresh_schema_upgrade_creates_all_tables(self):
+        from sqlalchemy import create_engine, inspect
+        self._run_with_db_url(lambda: self._upgrade())
         engine = create_engine(TEST_POSTGRES_URL)
         tables = set(inspect(engine).get_table_names())
         expected = {"users", "user_profiles", "body_records", "workout_plans",
@@ -139,31 +202,20 @@ class TestPgMigration(PostgresTestBase):
 
     def test_upgrade_then_check_no_drift(self):
         from alembic import command
-        old = os.environ.get("DATABASE_URL")
-        os.environ["DATABASE_URL"] = TEST_POSTGRES_URL
-        try:
-            self._upgrade()
-            command.check(self._alembic_cfg())  # 无漂移则不抛异常
-        finally:
-            if old is None:
-                os.environ.pop("DATABASE_URL", None)
-            else:
-                os.environ["DATABASE_URL"] = old
+        self._run_with_db_url(lambda: (self._upgrade(),
+                                       command.check(self._alembic_cfg())))
 
-    def test_downgrade_base_drops_tables(self):
+    def test_downgrade_base_drops_all_business_tables(self):
+        """R-1A-22：回滚须删全部 9 张业务表，alembic_version 保留。"""
         from sqlalchemy import create_engine, inspect
-        old = os.environ.get("DATABASE_URL")
-        os.environ["DATABASE_URL"] = TEST_POSTGRES_URL
-        try:
+        def action():
             self._upgrade()
             self._downgrade("base")
-        finally:
-            if old is None:
-                os.environ.pop("DATABASE_URL", None)
-            else:
-                os.environ["DATABASE_URL"] = old
+        self._run_with_db_url(action)
         engine = create_engine(TEST_POSTGRES_URL)
-        self.assertNotIn("checkins", inspect(engine).get_table_names())
+        tables = set(inspect(engine).get_table_names())
+        self.assertEqual(tables, {"alembic_version"},
+                         f"downgrade 后应仅剩 alembic_version，实际: {tables}")
         engine.dispose()
 
 
@@ -175,14 +227,30 @@ class TestPgSupersedeRace(PostgresTestBase):
         old_id = repo.add_memory_entry(uid, kind="fact", content="v1",
                                        factory=self.factory)
 
-        results = self.run_threads(lambda i: repo.supersede_memory(
-            uid, old_id, f"v2-by-{i}", factory=self.factory))
-        winners = [i for i, e in enumerate(results) if e is None]
-        conflicts = [e for e in results if isinstance(e, ConflictError)]
+        errors = [None] * self.THREADS
+        barrier = threading.Barrier(self.THREADS)
+
+        def attempt(i):
+            try:
+                barrier.wait(timeout=10)
+                repo.supersede_memory(uid, old_id, f"v2-by-{i}",
+                                      factory=self.factory)
+            except Exception as e:  # noqa: BLE001
+                errors[i] = e
+
+        threads = [threading.Thread(target=attempt, args=(i,))
+                   for i in range(self.THREADS)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        winners = [i for i, e in enumerate(errors) if e is None]
+        conflicts = [e for e in errors if isinstance(e, ConflictError)]
         self.assertEqual(len(winners), 1, "并发作废必须恰好一个胜出")
         self.assertEqual(len(conflicts), self.THREADS - 1,
                          "败者必须收到 ConflictError 而非其他异常")
-        for e in results:
+        for e in errors:
             if e is not None:
                 self.assertIsInstance(e, ConflictError, f"非法异常: {e!r}")
 
@@ -204,13 +272,50 @@ class TestPgUpsertRace(PostgresTestBase):
     """B1-1/B1-9：真并行连接下首写撞唯一约束 → 重试收敛为一行。"""
 
     def test_concurrent_first_write_converges_to_one_row(self):
+        """R-1A-17：确定性触发"撞唯一约束→重试"。
+
+        占用者会话先插入首写但不提交；竞争者首写的 INSERT 撞未提交行阻塞，
+        占用者提交后竞争者全部落入 IntegrityError → 重试 UPDATE 收敛一行。
+        朴素实现（不重试）会直接上抛 IntegrityError 使本用例失败。
+        """
         uid = self.make_user()
         d = date(2026, 11, 12)
-        results = self.run_threads(lambda i: repo.upsert_checkin(
-            uid, d, workout_done=bool(i % 2), diet_followed=True,
-            note=f"write-{i}", factory=self.factory))
-        for e in results:
-            self.assertIsNone(e, f"并发首写必须全部成功（重试收敛）: {e!r}")
+        blocker = self.factory.sessionmaker()  # 占用者：持有未提交的首写
+        blocker.add(Checkin(user_id=uid, checkin_date=d, workout_done=True,
+                            diet_followed=True))
+        blocker.flush()
+        try:
+            with mock.patch.object(
+                    repo, "_retry_update_after_unique_conflict",
+                    wraps=repo._retry_update_after_unique_conflict) as retry_spy:
+                results = [None] * self.THREADS
+                barrier = threading.Barrier(self.THREADS)
+
+                def attempt(i):
+                    try:
+                        barrier.wait(timeout=10)
+                        repo.upsert_checkin(uid, d, workout_done=bool(i % 2),
+                                            diet_followed=True,
+                                            note=f"write-{i}",
+                                            factory=self.factory)
+                    except Exception as e:  # noqa: BLE001
+                        results[i] = e
+
+                threads = [threading.Thread(target=attempt, args=(i,))
+                           for i in range(self.THREADS)]
+                for t in threads:
+                    t.start()
+                time.sleep(0.5)  # 等竞争者全部撞上未提交行
+                blocker.commit()
+                for t in threads:
+                    t.join()
+            self.assertEqual([e for e in results if e], [],
+                             f"并发首写必须全部成功（重试收敛）: {results}")
+            self.assertGreaterEqual(
+                retry_spy.call_count, 1,
+                "必须真实触发唯一冲突重试（确定性持锁竞争）")
+        finally:
+            blocker.close()
         rows = repo.list_checkins(uid, factory=self.factory)
         self.assertEqual(len(rows), 1, "重复首写必须收敛为一行")
         valid = {f"write-{i}" for i in range(self.THREADS)}
@@ -219,14 +324,52 @@ class TestPgUpsertRace(PostgresTestBase):
     def test_body_record_concurrent_first_write(self):
         uid = self.make_user()
         d = date(2026, 11, 12)
-        results = self.run_threads(lambda i: repo.upsert_body_record(
+        self.run_threads(lambda i: repo.upsert_body_record(
             uid, d, weight_kg=round(70.0 - i * 0.1, 1), factory=self.factory))
-        for e in results:
-            self.assertIsNone(e, f"并发首写必须全部成功: {e!r}")
         rows = repo.list_body_records(uid, factory=self.factory)
         self.assertEqual(len(rows), 1)
         self.assertTrue(any(abs(rows[0]["weight_kg"] - (70.0 - i * 0.1)) < 1e-6
                             for i in range(self.THREADS)))
+
+
+class TestPgMultiprocessRace(PostgresTestBase):
+    """R-1A-18/§3 B1-9.5：多进程 + 每进程独立 engine 的真实竞争。"""
+
+    def test_mp_first_write_converges_to_one_row(self):
+        from concurrent.futures import ProcessPoolExecutor
+        uid = self.make_user()
+        with ProcessPoolExecutor(max_workers=self.THREADS,
+                                 initializer=_mp_init,
+                                 initargs=(TEST_POSTGRES_URL,)) as ex:
+            results = list(ex.map(_mp_upsert, [(i, uid)
+                                               for i in range(self.THREADS)]))
+        self.assertEqual([r for r in results if r], [],
+                         f"多进程首写必须全部成功: {results}")
+        rows = repo.list_checkins(uid, factory=self.factory)
+        self.assertEqual(len(rows), 1, "多进程首写必须收敛为一行")
+        self.assertIn(rows[0]["note"],
+                      {f"mp-{i}" for i in range(self.THREADS)})
+
+    def test_mp_supersede_single_winner(self):
+        from concurrent.futures import ProcessPoolExecutor
+        uid = self.make_user()
+        old_id = repo.add_memory_entry(uid, kind="fact", content="v1",
+                                       factory=self.factory)
+        with ProcessPoolExecutor(max_workers=self.THREADS,
+                                 initializer=_mp_init,
+                                 initargs=(TEST_POSTGRES_URL,)) as ex:
+            results = list(ex.map(
+                _mp_supersede, [(i, uid, old_id) for i in range(self.THREADS)]))
+        winners = [r for r in results if r is None]
+        conflicts = [r for r in results
+                     if r and r.startswith("ConflictError")]
+        self.assertEqual(len(winners), 1, f"多进程作废必须恰好一个胜出: {results}")
+        self.assertEqual(len(conflicts), self.THREADS - 1)
+        active = repo.list_memory_entries(uid, factory=self.factory)
+        self.assertEqual(len(active), 1)  # 无双有效
+        full = repo.list_memory_entries(uid, include_superseded=True,
+                                        factory=self.factory)
+        self.assertEqual(len(full), 2)    # 留痕完整、无回滚孤儿
 
 
 if __name__ == "__main__":
