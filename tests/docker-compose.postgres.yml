@@ -1,0 +1,22 @@
+# 1A-PG 本地 Postgres 测试环境（整改方案 §9.1/G4）
+#
+# 启动：docker compose -f tests/docker-compose.postgres.yml up -d
+# 连接：TEST_POSTGRES_URL=postgresql+psycopg://postgres:postgres@localhost:5432/fitness_test
+# 说明：测试（tests/test_postgres.py）仅在 TEST_POSTGRES_URL 存在时执行，
+#       缺失时 skip 并明确标记"1A-PG pending"，不得算绿（§9.1 兜底约定）。
+
+services:
+  postgres:
+    image: postgres:16
+    container_name: fitness-postgres-test
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: fitness_test
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d fitness_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
