@@ -1,10 +1,11 @@
-"""
-storage/engine.py —— 引擎创建、连接池、事务管理（双引擎）
+"""storage/engine.py —— 引擎工厂、连接池、事务管理（双引擎）
 
 - 引擎由 DATABASE_URL 决定（sqlite:///... 或 postgresql+psycopg://...），业务代码零感知；
-- SQLite：启动时开启 WAL（读写并发）与外键约束；
+- SQLite：WAL（读写并发）+ 外键约束 + busy_timeout=5000（多进程等锁而非立刻报错）；
 - PostgreSQL：连接池默认小起步（生产按负载调）；
-- 提供 session_scope 上下文管理器：保证短事务（with 块即事务边界，异常自动回滚）。
+- EngineFactory 按 URL 缓存（加锁防首次并发竞态），不同 URL 互不串库（B1-8）；
+- session_scope 短事务上下文：with 块即事务边界，异常自动回滚；
+  支持显式传入 factory（测试/FastAPI 依赖注入），否则用默认工厂。
 
 本文件不 import langchain 等任何框架。
 """
@@ -12,19 +13,18 @@ storage/engine.py —— 引擎创建、连接池、事务管理（双引擎）
 from __future__ import annotations
 
 import os
+import threading
 from contextlib import contextmanager
 
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
+from sqlalchemy.engine.url import make_url
 from sqlalchemy.orm import Session, sessionmaker
 
 from storage.models import Base
 
 DEFAULT_SQLITE_URL = "sqlite:///./data/fitness.db"
-
-_engine: Engine | None = None
-_SessionLocal: sessionmaker | None = None
 
 
 def get_database_url() -> str:
@@ -34,7 +34,7 @@ def get_database_url() -> str:
 
 
 def _apply_sqlite_pragmas(engine: Engine) -> None:
-    """SQLite 专用：WAL 模式（读写并发）+ 外键约束。"""
+    """SQLite 专用：WAL 模式 + 外键约束 + busy_timeout（B1-9/V12）。"""
     if not engine.url.get_backend_name() == "sqlite":
         return
 
@@ -43,48 +43,84 @@ def _apply_sqlite_pragmas(engine: Engine) -> None:
         cursor = dbapi_conn.cursor()
         cursor.execute("PRAGMA journal_mode=WAL")
         cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA busy_timeout=5000")
         cursor.close()
 
 
-def get_engine(url: str | None = None) -> Engine:
-    """创建（或返回单例）引擎。"""
-    global _engine, _SessionLocal
-    if _engine is not None:
-        return _engine
+class EngineFactory:
+    """一个数据库 URL 对应一个引擎 + sessionmaker（B1-8：替代可变全局单例）。
 
+    生产（FastAPI）与测试均可显式实例化并注入 session_scope(factory=...)；
+    模块级 get_factory(url) 提供按 URL 缓存的默认工厂，兼容 repository 直调。
+    """
+
+    def __init__(self, url: str | None = None) -> None:
+        self.url = url or get_database_url()
+        kwargs: dict = {"pool_pre_ping": True}
+        if self.url.startswith("sqlite"):
+            # SQLite：单写者模型，连接池保持小而确定
+            kwargs["pool_size"] = 1
+            kwargs["max_overflow"] = 0
+            kwargs["connect_args"] = {"check_same_thread": False}
+        else:
+            # PostgreSQL：生产起步配置
+            kwargs["pool_size"] = 5
+            kwargs["max_overflow"] = 5
+        self.engine: Engine = create_engine(self.url, **kwargs)
+        _apply_sqlite_pragmas(self.engine)
+        self.sessionmaker = sessionmaker(bind=self.engine, expire_on_commit=False)
+
+    def dispose(self) -> None:
+        self.engine.dispose()
+
+    def is_file_sqlite(self) -> bool:
+        """是否为文件型 SQLite（区别于 :memory: 与 Postgres）。"""
+        url = make_url(self.url)
+        return (
+            url.get_backend_name() == "sqlite"
+            and url.database is not None
+            and url.database != ":memory:"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 默认工厂缓存（按 URL）+ 首次构建锁
+# ---------------------------------------------------------------------------
+
+_factories: dict[str, EngineFactory] = {}
+_factories_lock = threading.Lock()
+
+
+def get_factory(url: str | None = None) -> EngineFactory:
+    """返回该 URL 的工厂（缓存）；不同 URL 各持独立引擎，互不串库。"""
     url = url or get_database_url()
-    kwargs: dict = {"pool_pre_ping": True}
-    if url.startswith("sqlite"):
-        # SQLite：单写者模型，连接池保持小而确定
-        kwargs["pool_size"] = 1
-        kwargs["max_overflow"] = 0
-        kwargs["connect_args"] = {"check_same_thread": False}
-    else:
-        # PostgreSQL：生产起步配置
-        kwargs["pool_size"] = 5
-        kwargs["max_overflow"] = 5
+    with _factories_lock:
+        if url not in _factories:
+            _factories[url] = EngineFactory(url)
+        return _factories[url]
 
-    _engine = create_engine(url, **kwargs)
-    _apply_sqlite_pragmas(_engine)
-    _SessionLocal = sessionmaker(bind=_engine, expire_on_commit=False)
-    return _engine
+
+def get_engine(url: str | None = None) -> Engine:
+    """兼容旧接口：返回该 URL 的引擎。"""
+    return get_factory(url).engine
 
 
 def init_db(url: str | None = None) -> Engine:
-    """建表（MVP 用 create_all；阶段 4 引入 Alembic 后此方法逐步退出）。"""
+    """建表（MVP 用 create_all；Alembic 基线建立后逐步退出）。"""
     engine = get_engine(url)
     Base.metadata.create_all(engine)
     return engine
 
 
 @contextmanager
-def session_scope(url: str | None = None) -> Session:
+def session_scope(url: str | None = None, factory: EngineFactory | None = None) -> Session:
     """短事务上下文：进入即开事务，退出提交；任何异常自动回滚。
 
     使用约束：单个 with 块只做紧凑的一组写操作，禁止长事务。
+    优先使用显式 factory（测试/依赖注入）；否则按 url 取默认工厂。
     """
-    engine = get_engine(url)
-    session = Session(bind=engine) if _SessionLocal is None else _SessionLocal()
+    f = factory or get_factory(url)
+    session = f.sessionmaker()
     try:
         yield session
         session.commit()
@@ -96,9 +132,8 @@ def session_scope(url: str | None = None) -> Session:
 
 
 def reset_engine() -> None:
-    """测试专用：销毁单例引擎，强制下次 get_engine 重建。"""
-    global _engine, _SessionLocal
-    if _engine is not None:
-        _engine.dispose()
-    _engine = None
-    _SessionLocal = None
+    """测试专用：销毁全部缓存工厂，强制下次 get_factory 重建。"""
+    with _factories_lock:
+        for f in _factories.values():
+            f.dispose()
+        _factories.clear()

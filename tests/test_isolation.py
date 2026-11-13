@@ -21,6 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from storage import repository as repo
 from storage.engine import init_db, reset_engine
+from storage.errors import NotFoundError
 
 
 class IsolationTestBase(unittest.TestCase):
@@ -102,9 +103,10 @@ class TestFullDataIsolation(IsolationTestBase):
     def test_direct_id_attacks_denied(self):
         d = date(2026, 11, 12)
         # 用猜测/遍历 id 的方式尝试触碰他人资源
-        with self.assertRaises((PermissionError, ValueError)):
+        # B1-2：不存在与他人统一抛 NotFoundError（同文案，防枚举）
+        with self.assertRaises(NotFoundError):
             repo.list_messages(self.sid, self.bob)          # 他人会话
-        with self.assertRaises(PermissionError):
+        with self.assertRaises(NotFoundError):
             repo.append_message(self.sid, self.bob, "user", "注入")
         # 注入失败后会话未被污染
         self.assertEqual(len(repo.list_messages(self.sid, self.alice)), 1)

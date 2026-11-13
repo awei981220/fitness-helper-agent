@@ -49,6 +49,10 @@ KCAL_PER_G_FAT = 9.0
 SAFE_WEEKLY_LOSS_RATE = (0.005, 0.01)  # 每周减重组占体重比例 0.5%~1.0%
 
 
+class InfeasibleTargetError(ValueError):
+    """目标热量无法容纳蛋白+脂肪（结构不可行），拒绝而非静默碳水归零（B1-10）。"""
+
+
 @dataclass
 class TDEEResult:
     bmr: float            # 基础代谢 kcal/d
@@ -155,6 +159,12 @@ def calc_macros(weight_kg: float, target_kcal: float,
     """
     notes = []
 
+    # B1-10：输入硬校验（非法输入当场拒绝，不返回不可行结果）
+    if weight_kg <= 0:
+        raise ValueError("体重必须大于 0 kg")
+    if target_kcal <= 0:
+        raise ValueError("目标热量必须大于 0 kcal")
+
     if not (PROTEIN_G_PER_KG[0] <= protein_per_kg <= PROTEIN_G_PER_KG[1]):
         notes.append(
             f"蛋白质 {protein_per_kg} g/kg 超出 ISSN 推荐区间 "
@@ -172,6 +182,14 @@ def calc_macros(weight_kg: float, target_kcal: float,
 
     if protein_kcal + fat_kcal > 0.85 * target_kcal:
         notes.append("蛋白+脂肪热量占比超过 85%，目标热量可能过低或设置不合理。")
+
+    # B1-10：结构不可行硬拒绝（例：calc_macros(70, 1000) 会得出 1134 kcal、碳水 0）
+    if protein_kcal + fat_kcal >= target_kcal:
+        raise InfeasibleTargetError(
+            f"蛋白({protein_kcal:.0f} kcal)+脂肪({fat_kcal:.0f} kcal) 已达到/超过"
+            f"目标热量({target_kcal:.0f} kcal)，宏量结构不可行："
+            "请提高目标热量或降低蛋白/脂肪系数。"
+        )
 
     carb_kcal = max(target_kcal - protein_kcal - fat_kcal, 0)
     carb_g = round(carb_kcal / KCAL_PER_G_CARB, 1)
@@ -196,6 +214,11 @@ def calc_macros(weight_kg: float, target_kcal: float,
 
 def calc_bmi(weight_kg: float, height_cm: float) -> float:
     """BMI = 体重(kg) / 身高(m)^2，仅作粗略参考，不适用于肌肉量高人群的判断。"""
+    # B1-10：输入硬校验（身高 0 原先直接除零）
+    if weight_kg <= 0:
+        raise ValueError("体重必须大于 0 kg")
+    if height_cm <= 0:
+        raise ValueError("身高必须大于 0 cm")
     h = height_cm / 100
     return round(weight_kg / (h * h), 1)
 

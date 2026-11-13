@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from memory.manager import MemoryManager, recall
 from storage import repository as repo
 from storage.engine import init_db, reset_engine
+from storage.errors import ConflictError, NotFoundError
 
 
 class MemoryTestBase(unittest.TestCase):
@@ -84,8 +85,25 @@ class TestLongTermMemory(MemoryTestBase):
     def test_supersede_foreign_entry_denied(self):
         a, b = self.make_user("alice"), self.make_user("bob")
         eid = self.mgr.remember(a, kind="fact", content="A 的记忆")
-        with self.assertRaises(PermissionError):
+        # B1-2：跨用户/不存在统一 NotFoundError（不暴露资源是否存在）
+        with self.assertRaises(NotFoundError):
             self.mgr.supersede(b, eid, "篡改")
+
+    def test_supersede_twice_raises_conflict(self):
+        """B1-4：已作废条目再次作废抛 ConflictError，不留双有效。"""
+        uid = self.make_user()
+        old_id = self.mgr.remember(uid, kind="fact", content="v1")
+        self.mgr.supersede(uid, old_id, "v2")
+        with self.assertRaises(ConflictError):
+            self.mgr.supersede(uid, old_id, "v3")
+        active = self.mgr.list_memories(uid)
+        self.assertEqual(len(active), 1)
+        self.assertEqual(active[0]["content"], "v2")
+
+    def test_supersede_nonexistent_raises_not_found(self):
+        uid = self.make_user()
+        with self.assertRaises(NotFoundError):
+            self.mgr.supersede(uid, 99999, "x")
 
 
 class TestShortTermMemory(MemoryTestBase):
@@ -100,7 +118,8 @@ class TestShortTermMemory(MemoryTestBase):
     def test_context_ownership_enforced(self):
         owner, attacker = self.make_user("alice"), self.make_user("bob")
         sid = self.mgr.create_session(owner)
-        with self.assertRaises(PermissionError):
+        # B1-2：统一 NotFoundError（不区分不存在/他人，防枚举）
+        with self.assertRaises(NotFoundError):
             self.mgr.get_context(attacker, sid)
 
 

@@ -94,14 +94,10 @@ class MemoryManager:
     def supersede(self, user_id: int, old_entry_id: int, new_content: str,
                   source: str = "agent") -> int:
         """旧结论作废并记录替代关系（留痕，不物理删除）。返回新条目 id。
-        新条目继承旧条目的 kind。"""
-        old_entries = repo.list_memory_entries(user_id, include_superseded=True)
-        old = next((e for e in old_entries if e["id"] == old_entry_id), None)
-        if old is None:
-            raise PermissionError("记忆条目不存在或不属于该用户")
-        new_id = repo.add_memory_entry(user_id, kind=old["kind"],
-                                       content=new_content, source=source)
-        repo.mark_superseded(user_id, old_entry_id, new_id)
+
+        单事务原子完成（B1-4）：新条目继承旧条目的 kind；
+        旧条目已作废时抛 ConflictError，不留双有效、不断链。"""
+        new_id = repo.supersede_memory(user_id, old_entry_id, new_content, source)
         self.invalidate_snapshot(user_id)
         return new_id
 

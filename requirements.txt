@@ -2,6 +2,10 @@
 SQLAlchemy>=2.0,<3.0        # ORM + 双引擎（SQLite 开发 / PostgreSQL 生产）
 python-dotenv>=1.0        # .env 环境变量加载
 
+# 迁移与生产引擎（1A：B1-9）
+alembic>=1.20,<2.0        # Schema 迁移（baseline 起替代 create_all 演进）
+psycopg[binary]>=3.3,<4.0 # PostgreSQL 驱动（生产引擎 + 双引擎测试）
+
 # —— 阶段 2 起追加 ——
 # langchain-core>=0.3
 # langchain>=0.3

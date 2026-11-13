@@ -103,5 +103,38 @@ class TestBMIAndLossRate(unittest.TestCase):
         self.assertFalse(weekly_loss_check(70, 0.1)["ok"])  # 低于下限也提示
 
 
+class TestInputValidation(unittest.TestCase):
+    """B1-10：非法输入硬校验（拒绝而非返回不可行结果）。"""
+
+    def test_bmi_rejects_nonpositive(self):
+        from tools.metabolism import calc_bmi
+        for w, h in ((0, 175), (-1, 175), (70, 0), (70, -5)):
+            with self.assertRaises(ValueError):
+                calc_bmi(w, h)
+
+    def test_macros_rejects_nonpositive(self):
+        from tools.metabolism import calc_macros
+        with self.assertRaises(ValueError):
+            calc_macros(0, 2000)
+        with self.assertRaises(ValueError):
+            calc_macros(70, 0)
+        with self.assertRaises(ValueError):
+            calc_macros(70, -500)
+
+    def test_macros_rejects_infeasible_target(self):
+        """蛋白+脂肪超过目标热量时拒绝，不允许碳水静默归零。"""
+        from tools.metabolism import InfeasibleTargetError, calc_macros
+        with self.assertRaises(InfeasibleTargetError):
+            calc_macros(70, 1000)    # 1134 kcal > 1000
+        # 边界可行目标不受影响
+        m = calc_macros(70, 1200)
+        self.assertGreater(m.carb_g, 0)
+
+    def test_errors_are_valueerror_subclass(self):
+        """适配器约定：错误类型统一为 ValueError 子类。"""
+        from tools.metabolism import InfeasibleTargetError
+        self.assertTrue(issubclass(InfeasibleTargetError, ValueError))
+
+
 if __name__ == "__main__":
     unittest.main()

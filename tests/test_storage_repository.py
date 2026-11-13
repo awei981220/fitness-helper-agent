@@ -17,6 +17,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from storage import repository as repo
 from storage.engine import init_db, reset_engine
+from storage.errors import (
+    ConflictError, DomainError, NotFoundError, PermissionDeniedError,
+)
 
 
 class RepositoryTestBase(unittest.TestCase):
@@ -128,9 +131,10 @@ class TestSessionOwnership(RepositoryTestBase):
         sid = repo.create_session(owner)
         repo.append_message(sid, owner, role="user", content="私密内容")
 
-        with self.assertRaises(PermissionError):
+        # B1-2：不存在与他人统一 NotFoundError（同文案，防枚举）
+        with self.assertRaises(NotFoundError):
             repo.append_message(sid, attacker, role="user", content="越权写入")
-        with self.assertRaises(PermissionError):
+        with self.assertRaises(NotFoundError):
             repo.list_messages(sid, attacker)
         # 越权写入失败后，会话内容未被污染
         self.assertEqual(len(repo.list_messages(sid, owner)), 1)
@@ -162,8 +166,116 @@ class TestMemoryEntries(RepositoryTestBase):
     def test_cross_user_supersede_denied(self):
         u1, u2 = self.make_user("alice"), self.make_user("bob")
         eid = repo.add_memory_entry(u1, kind="fact", content="A的记忆")
-        with self.assertRaises(PermissionError):
+        # B1-2：旧条目归属他人 → NotFoundError（不暴露存在性）
+        with self.assertRaises(NotFoundError):
             repo.mark_superseded(u2, eid, 999)
+
+    def test_supersede_rejects_superseded_new_entry(self):
+        """B1-2：替代条目（new）已作废时不能作为新结论。
+
+        语义说明：superseded_by 从旧指向新，链可继续延伸（A→B→C 合法）；
+        被作废的是旧条目，已作废的旧条目不能再作废（见 test_supersede_twice）。"""
+        uid = self.make_user()
+        s1 = repo.add_memory_entry(uid, kind="fact", content="v1")
+        s2 = repo.add_memory_entry(uid, kind="fact", content="v2")
+        s3 = repo.add_memory_entry(uid, kind="fact", content="v3")
+        repo.mark_superseded(uid, s1, s2)   # s1 作废 → s2 生效
+        repo.mark_superseded(uid, s2, s3)   # s2 作废 → s3 生效
+        with self.assertRaises(ConflictError):
+            repo.mark_superseded(uid, s3, s2)   # s2 已作废，不能作为新结论
+
+    def test_supersede_twice_raises_conflict(self):
+        """B1-4：重复作废抛 ConflictError。"""
+        uid = self.make_user()
+        old_id = repo.add_memory_entry(uid, kind="fact", content="v1")
+        new_id = repo.add_memory_entry(uid, kind="fact", content="v2")
+        repo.mark_superseded(uid, old_id, new_id)
+        other_id = repo.add_memory_entry(uid, kind="fact", content="v3")
+        with self.assertRaises(ConflictError):
+            repo.mark_superseded(uid, old_id, other_id)
+
+
+class TestPatchUpsertSemantics(RepositoryTestBase):
+    """B1-1：PATCH 语义——只更新显式传入字段，未传保持原值。"""
+
+    def test_checkin_partial_update_keeps_unset_fields(self):
+        uid = self.make_user()
+        d = date(2026, 11, 12)
+        repo.upsert_checkin(uid, d, True, True, weight_kg=60.0, note="晨跑")
+        # 只更新布尔：weight/note 必须保留
+        repo.upsert_checkin(uid, d, False, False)
+
+        row = repo.list_checkins(uid)[0]
+        self.assertFalse(row["workout_done"])
+        self.assertEqual(row["weight_kg"], 60.0)
+        self.assertEqual(row["note"], "晨跑")
+
+    def test_checkin_explicit_none_clears(self):
+        uid = self.make_user()
+        d = date(2026, 11, 12)
+        repo.upsert_checkin(uid, d, True, True, weight_kg=60.0, note="x")
+        repo.upsert_checkin(uid, d, weight_kg=None, note=None)
+
+        row = repo.list_checkins(uid)[0]
+        self.assertIsNone(row["weight_kg"])
+        self.assertIsNone(row["note"])
+
+    def test_body_record_partial_update_keeps_body_fat(self):
+        uid = self.make_user()
+        d = date(2026, 11, 12)
+        repo.upsert_body_record(uid, d, weight_kg=70.0, body_fat_pct=20.0,
+                                waist_cm=80.0)
+        # 只更新体重：体脂/腰围保留
+        repo.upsert_body_record(uid, d, weight_kg=69.5)
+
+        row = repo.list_body_records(uid)[0]
+        self.assertEqual(row["weight_kg"], 69.5)
+        self.assertEqual(row["body_fat_pct"], 20.0)
+        self.assertEqual(row["waist_cm"], 80.0)
+
+    def test_empty_values_is_noop(self):
+        """B1-1/A12：全空调用不生成非法 SQL，也不产生行。"""
+        uid = self.make_user()
+        d = date(2026, 11, 12)
+        repo.upsert_checkin(uid, d)
+        repo.upsert_body_record(uid, d)
+        self.assertEqual(repo.list_checkins(uid), [])
+        self.assertEqual(repo.list_body_records(uid), [])
+
+    def test_first_write_missing_required_raises(self):
+        """B1-1：行不存在且缺必填字段 → 领域异常，不留半行。"""
+        uid = self.make_user()
+        d = date(2026, 11, 12)
+        with self.assertRaises(DomainError):
+            repo.upsert_checkin(uid, d, note="只有备注")          # 缺两个布尔
+        with self.assertRaises(DomainError):
+            repo.upsert_body_record(uid, d, body_fat_pct=20.0)    # 缺体重
+        self.assertEqual(repo.list_checkins(uid), [])
+        self.assertEqual(repo.list_body_records(uid), [])
+
+
+class TestWorkoutLogOwnership(RepositoryTestBase):
+    """B1-2：引用型外键（plan_id）归属校验。"""
+
+    def test_cross_user_plan_reference_denied(self):
+        owner, attacker = self.make_user("alice"), self.make_user("bob")
+        plan_id = repo.create_plan(owner, {"week": 1})
+        with self.assertRaises(PermissionDeniedError):
+            repo.add_workout_log(attacker, date(2026, 11, 12), "深蹲",
+                                 sets=[], plan_id=plan_id)
+
+    def test_nonexistent_plan_reference_denied(self):
+        uid = self.make_user()
+        with self.assertRaises(NotFoundError):
+            repo.add_workout_log(uid, date(2026, 11, 12), "深蹲",
+                                 sets=[], plan_id=99999)
+
+    def test_own_plan_reference_ok(self):
+        uid = self.make_user()
+        plan_id = repo.create_plan(uid, {"week": 1})
+        log_id = repo.add_workout_log(uid, date(2026, 11, 12), "深蹲",
+                                      sets=[{"reps": 5}], plan_id=plan_id)
+        self.assertIsInstance(log_id, int)
 
 
 if __name__ == "__main__":

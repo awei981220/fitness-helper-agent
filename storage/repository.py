@@ -1,11 +1,12 @@
-"""
-storage/repository.py —— 数据访问层（第二道隔离防线：接口强制 user_id）
+"""storage/repository.py —— 数据访问层（第二道隔离防线：接口强制 user_id）
 
-设计约束（docs/存储与记忆模块设计文档.md §5）：
-- 每个方法强制 user_id 参数；本类不提供任何"不带用户维度"的查询；
-- 按主键 id 访问前必须校验归属（ownership check），跨用户访问抛 PermissionError；
-- 写操作全部走 session_scope 短事务；upsert 幂等（用户+日期唯一约束），
-  并发下"先更新、撞约束则改更新"重试策略保证不丢不重；
+设计约束（docs/存储与记忆模块设计文档.md §5、整改方案 v1.3.2）：
+- 每个方法强制 user_id 参数；本类不提供任何"不带用户维度"的查询
+  （全局只读目录的审计豁免见 2A/B2-1，届时加入白名单）；
+- 按主键 id 访问前必须校验归属（ownership check），跨用户访问抛 PermissionDeniedError；
+- 写操作全部走 session_scope 短事务；upsert 为 PATCH 语义（B1-1）：只更新显式传入字段，
+  未传字段保持原值，全空 values 为 no-op；
+- 引用型外键（plan_id、superseded_by）同事务校验归属（B1-2），消除 TOCTOU；
 - 本文件不 import langchain 等任何框架。
 """
 
@@ -17,14 +18,15 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 from storage.engine import session_scope
+from storage.errors import (
+    ConflictError, DomainError, NotFoundError, PermissionDeniedError,
+)
 from storage.models import (
     BodyRecord, Checkin, ConversationSession, MemoryEntry, Message,
     User, UserProfile, WorkoutLog, WorkoutPlan,
 )
 
-
-class PermissionError_(PermissionError):
-    """跨用户访问尝试。"""
+_UNSET = object()  # B1-1：区分"未传"与"显式传 None"的哨兵
 
 
 # ---------------------------------------------------------------------------
@@ -51,7 +53,7 @@ def get_user(user_id: int) -> User | None:
 
 
 # ---------------------------------------------------------------------------
-# 档案（版本化：更新=插新行+切换 is_current）
+# 档案（版本化：更新=插新行+切换 is_current；乐观锁 1B/B1-3）
 # ---------------------------------------------------------------------------
 
 def save_profile(user_id: int, profile: dict, schema_version: int = 1) -> int:
@@ -92,14 +94,21 @@ def list_profile_history(user_id: int) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# 身体指标（幂等 upsert）
+# 身体指标（PATCH 语义幂等 upsert，B1-1）
 # ---------------------------------------------------------------------------
 
 def _idempotent_upsert(model, user_id: int, date_field: str,
-                       date_value: date, values: dict) -> None:
-    """按 (user_id, date) 幂等写入：先更新；无行则插入；
-    并发下两个线程同时"无行→插入"会撞唯一约束（IntegrityError），
-    此时回滚并改为更新——保证不丢不重、调用方无感知。"""
+                       date_value: date, values: dict,
+                       required_keys: tuple = ()) -> None:
+    """按 (user_id, date) 幂等写入（PATCH 语义）：
+
+    - 只更新 values 中显式给出的字段；
+    - 行不存在则插入；并发下两个线程同时"无行→插入"会撞唯一约束（IntegrityError），
+      调用方捕获后改为更新——保证不丢不重；
+    - 行不存在且缺必填字段（required_keys）时抛 DomainError，不生成非法行。
+    """
+    if not values:
+        return  # B1-1：全空 no-op，不生成 "UPDATE ... SET" 非法 SQL
     with session_scope() as s:
         result = s.execute(
             update(model)
@@ -107,18 +116,23 @@ def _idempotent_upsert(model, user_id: int, date_field: str,
                    getattr(model, date_field) == date_value)
             .values(**values))
         if result.rowcount == 0:
+            missing = [k for k in required_keys if k not in values]
+            if missing:
+                raise DomainError(f"首次写入缺少必填字段: {missing}")
             s.add(model(user_id=user_id, **{date_field: date_value}, **values))
             s.flush()
 
 
-def upsert_body_record(user_id: int, record_date: date, weight_kg: float,
-                       body_fat_pct: float | None = None,
-                       waist_cm: float | None = None) -> None:
-    values = {"weight_kg": weight_kg, "body_fat_pct": body_fat_pct,
-              "waist_cm": waist_cm}
+def upsert_body_record(user_id: int, record_date: date,
+                       weight_kg=_UNSET, body_fat_pct=_UNSET,
+                       waist_cm=_UNSET) -> None:
+    """PATCH 语义：只更新显式传入的字段；weight_kg 为首次写入必填。"""
+    pairs = (("weight_kg", weight_kg),
+             ("body_fat_pct", body_fat_pct), ("waist_cm", waist_cm))
+    values = {k: v for k, v in pairs if v is not _UNSET}
     try:
         _idempotent_upsert(BodyRecord, user_id, "record_date",
-                           record_date, values)
+                           record_date, values, required_keys=("weight_kg",))
     except IntegrityError:
         with session_scope() as s:
             s.execute(
@@ -142,7 +156,7 @@ def list_body_records(user_id: int, days: int | None = None) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# 训练计划（版本化）
+# 训练计划（版本化；并发唯一 active 在 1B/B1-3 加部分唯一索引）
 # ---------------------------------------------------------------------------
 
 def create_plan(user_id: int, plan: dict) -> int:
@@ -175,7 +189,14 @@ def add_workout_log(user_id: int, session_date: date, exercise_name: str,
                     rpe: float | None = None,
                     duration_min: int | None = None,
                     note: str | None = None) -> int:
+    """写训练日志；plan_id 非空时同事务校验归属（B1-2）。"""
     with session_scope() as s:
+        if plan_id is not None:
+            plan = s.get(WorkoutPlan, plan_id)
+            if plan is None:
+                raise NotFoundError(f"计划 {plan_id} 不存在")
+            if plan.user_id != user_id:
+                raise PermissionDeniedError("无权引用其他用户的计划")
         row = WorkoutLog(user_id=user_id, plan_id=plan_id,
                          session_date=session_date, exercise_name=exercise_name,
                          sets_json=sets, rpe=rpe, duration_min=duration_min,
@@ -186,17 +207,24 @@ def add_workout_log(user_id: int, session_date: date, exercise_name: str,
 
 
 # ---------------------------------------------------------------------------
-# 打卡（幂等 upsert）
+# 打卡（PATCH 语义幂等 upsert，B1-1）
 # ---------------------------------------------------------------------------
 
-def upsert_checkin(user_id: int, checkin_date: date, workout_done: bool,
-                   diet_followed: bool, weight_kg: float | None = None,
-                   note: str | None = None) -> None:
-    values = {"workout_done": workout_done, "diet_followed": diet_followed,
-              "weight_kg": weight_kg, "note": note}
+def upsert_checkin(user_id: int, checkin_date: date,
+                   workout_done=_UNSET, diet_followed=_UNSET, *,
+                   weight_kg=_UNSET, note=_UNSET) -> None:
+    """PATCH 语义：只更新显式传入字段；首次写入必填两个布尔。
+
+    位置参数保持兼容：既有 `upsert_checkin(uid, d, True, True)` 调用不变。
+    """
+    pairs = (("workout_done", workout_done),
+             ("diet_followed", diet_followed),
+             ("weight_kg", weight_kg), ("note", note))
+    values = {k: v for k, v in pairs if v is not _UNSET}
     try:
         _idempotent_upsert(Checkin, user_id, "checkin_date",
-                           checkin_date, values)
+                           checkin_date, values,
+                           required_keys=("workout_done", "diet_followed"))
     except IntegrityError:
         with session_scope() as s:
             s.execute(
@@ -231,12 +259,14 @@ def create_session(user_id: int) -> int:
 
 
 def _owned_session(s, session_id: int, user_id: int) -> ConversationSession:
-    """归属校验：会话必须属于该用户，否则拒绝访问。"""
+    """归属校验：会话必须属于该用户，否则拒绝访问。
+
+    B1-2：不存在与他人统一抛 NotFoundError（同文案），防止通过异常类型
+    枚举会话是否存在。
+    """
     sess = s.get(ConversationSession, session_id)
-    if sess is None:
-        raise ValueError(f"会话 {session_id} 不存在")
-    if sess.user_id != user_id:
-        raise PermissionError_("无权访问其他用户的会话")
+    if sess is None or sess.user_id != user_id:
+        raise NotFoundError("会话不存在")
     return sess
 
 
@@ -271,7 +301,7 @@ def list_user_sessions(user_id: int) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# 长期记忆条目（原始 CRUD；分层逻辑在 memory/ 模块）
+# 长期记忆条目（分层逻辑在 memory/ 模块；原子作废见 B1-4）
 # ---------------------------------------------------------------------------
 
 def add_memory_entry(user_id: int, kind: str, content: str,
@@ -302,9 +332,53 @@ def list_memory_entries(user_id: int, kind: str | None = None,
 
 def mark_superseded(user_id: int, old_entry_id: int,
                     new_entry_id: int) -> None:
-    """旧条目作废：标记替代关系（留痕，不物理删除）。"""
+    """旧条目作废：标记替代关系（留痕，不物理删除）。
+
+    B1-2：同事务校验新旧条目归属；B1-4 后仅供 supersede_memory 内部使用。
+    """
     with session_scope() as s:
-        row = s.get(MemoryEntry, old_entry_id)
-        if row is None or row.user_id != user_id:
-            raise PermissionError_("无权操作其他用户的记忆")
-        row.superseded_by = new_entry_id
+        old = s.get(MemoryEntry, old_entry_id)
+        if old is None or old.user_id != user_id:
+            raise NotFoundError("记忆条目不存在")
+        if old.superseded_by is not None:
+            raise ConflictError("该记忆已被作废")
+        new = s.get(MemoryEntry, new_entry_id)
+        if new is None or new.user_id != user_id:
+            raise NotFoundError("替代条目不存在")
+        if new.superseded_by is not None:
+            raise ConflictError("替代条目已作废，不能作为新结论")
+        old.superseded_by = new_entry_id
+
+
+def supersede_memory(user_id: int, old_entry_id: int, new_content: str,
+                     source: str = "agent") -> int:
+    """原子作废并替代（B1-4）：锁定旧行 → 校验有效 → 插新条目（继承 kind）
+    → 条件更新旧行；单事务完成，崩溃/并发不留双有效、不断链。
+
+    - 旧条目不存在 → NotFoundError；已作废 → ConflictError；
+    - 并发竞争时条件更新 rowcount=0 → ConflictError；
+    - SQLite 无 FOR UPDATE（方言自动忽略），靠写锁 + 条件更新兜底；
+      Postgres 走行锁。
+    """
+    with session_scope() as s:
+        old = s.execute(
+            select(MemoryEntry)
+            .where(MemoryEntry.id == old_entry_id,
+                   MemoryEntry.user_id == user_id)
+            .with_for_update()).scalar_one_or_none()
+        if old is None:
+            raise NotFoundError("记忆条目不存在")
+        if old.superseded_by is not None:
+            raise ConflictError("该记忆已被作废")
+        new = MemoryEntry(user_id=user_id, kind=old.kind,
+                          content=new_content, source=source)
+        s.add(new)
+        s.flush()
+        res = s.execute(
+            update(MemoryEntry)
+            .where(MemoryEntry.id == old_entry_id,
+                   MemoryEntry.superseded_by.is_(None))
+            .values(superseded_by=new.id))
+        if res.rowcount == 0:
+            raise ConflictError("并发作废冲突，请重试")
+        return new.id
