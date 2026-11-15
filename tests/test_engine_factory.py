@@ -20,7 +20,10 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # 支持单模块运行（R-1A-15）
 
-from storage.engine import EngineFactory, get_factory, session_scope
+from storage.engine import (
+    EngineFactory, _ensure_sqlite_parent_dir, get_database_url, get_factory,
+    init_db, session_scope,
+)
 from storage.models import Base, User
 from _support import reset_engine
 
@@ -104,6 +107,65 @@ class TestMemorySqlite(EngineFactoryTestBase):
         self.assertFalse(EngineFactory("sqlite://").is_file_sqlite())
         self.assertFalse(EngineFactory("sqlite:///:memory:").is_file_sqlite())
         self.assertTrue(EngineFactory(self.new_url()).is_file_sqlite())
+
+
+class TestInitDbBootstrap(EngineFactoryTestBase):
+    """1C/B1-6：fresh clone 启动体验（目录自动创建 + 生产配置校验）。"""
+
+    def test_init_db_creates_missing_parent_dir(self):
+        sub = os.path.join(tempfile.gettempdir(), "fitness_bootstrap_sub")
+        db_path = os.path.join(sub, "fitness.db")
+        self.addCleanup(self._rmtree_quiet, sub)
+        engine = init_db(f"sqlite:///{db_path}")
+        try:
+            self.assertTrue(os.path.isdir(sub))
+            inspector = __import__("sqlalchemy").inspect(engine)
+            self.assertIn("users", inspector.get_table_names())
+        finally:
+            reset_engine()
+
+    def test_ensure_parent_dir_skips_memory_and_postgres(self):
+        """`:memory:`/无库名 SQLite 与 Postgres 不得尝试建目录（白盒 no-op）。"""
+        for url in ("sqlite://", "sqlite:///:memory:",
+                    "postgresql+psycopg://postgres:postgres@localhost:5432/fitness_test"):
+            _ensure_sqlite_parent_dir(url)  # 不抛错即为通过
+
+    def test_production_env_without_database_url_raises(self):
+        old_env = os.environ.get("APP_ENV")
+        old_url = os.environ.pop("DATABASE_URL", None)
+        os.environ["APP_ENV"] = "production"
+        try:
+            with self.assertRaises(RuntimeError) as cm:
+                get_database_url()
+            self.assertIn("DATABASE_URL", str(cm.exception))
+        finally:
+            if old_env is None:
+                os.environ.pop("APP_ENV", None)
+            else:
+                os.environ["APP_ENV"] = old_env
+            if old_url is not None:
+                os.environ["DATABASE_URL"] = old_url
+
+    def test_production_env_with_database_url_ok(self):
+        old_env = os.environ.get("APP_ENV")
+        old_url = os.environ.get("DATABASE_URL")
+        os.environ["APP_ENV"] = "Production "  # 大小写/空白不敏感
+        os.environ["DATABASE_URL"] = "sqlite:///:memory:"
+        try:
+            self.assertEqual(get_database_url(), "sqlite:///:memory:")
+        finally:
+            if old_env is None:
+                os.environ.pop("APP_ENV", None)
+            else:
+                os.environ["APP_ENV"] = old_env
+            if old_url is None:
+                os.environ.pop("DATABASE_URL", None)
+            else:
+                os.environ["DATABASE_URL"] = old_url
+
+    def _rmtree_quiet(self, path):
+        import shutil
+        shutil.rmtree(path, ignore_errors=True)
 
 
 class TestRepositoryFactoryInjection(EngineFactoryTestBase):

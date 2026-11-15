@@ -9,12 +9,15 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, timedelta
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # 支持单模块运行（R-1A-15）
 
-from memory.manager import MemoryManager, recall
+from memory.manager import (
+    SNAPSHOT_CACHE_MAX_ENTRIES, SNAPSHOT_TTL_SECONDS, MemoryManager, recall,
+)
 from storage import repository as repo
 from storage.engine import init_db
 from storage.errors import ConflictError, NotFoundError
@@ -157,6 +160,86 @@ class TestUserSnapshot(MemoryTestBase):
         a, b = self.make_user("alice"), self.make_user("bob")
         repo.save_profile(a, {"目标": "增肌"})
         self.assertIsNone(self.mgr.get_user_snapshot(b).profile)
+
+    # ---- 1C/B1-5：缓存 key/LRU/失效策略 ----
+
+    def test_snapshot_cache_hit_returns_same_object(self):
+        uid = self.make_user()
+        self.assertIs(self.mgr.get_user_snapshot(uid),
+                      self.mgr.get_user_snapshot(uid))
+
+    def test_snapshot_cache_keyed_by_weight_days(self):
+        """B1-5：key 为 (user_id, weight_days)，不同天数互不串且各占缓存。"""
+        uid = self.make_user()
+        for i in range(10):
+            repo.upsert_body_record(
+                uid, date(2026, 11, 1) + timedelta(days=i), weight_kg=70.0 - i)
+
+        snap7 = self.mgr.get_user_snapshot(uid, weight_days=7)
+        snap14 = self.mgr.get_user_snapshot(uid, weight_days=14)
+        self.assertEqual(len(snap7.recent_weight_trend), 7)
+        self.assertEqual(len(snap14.recent_weight_trend), 10)  # 只有 10 条，全取
+        self.assertIsNot(snap7, snap14)
+        self.assertEqual(len(self.mgr._snapshot_cache), 2)  # 两个 key 各一份
+        # 再取 7 天命中缓存，不新增条目
+        self.assertIs(self.mgr.get_user_snapshot(uid, weight_days=7), snap7)
+
+    def test_append_message_does_not_invalidate_snapshot(self):
+        """B1-5：messages 不在快照内，append_message 不再使缓存失效。"""
+        uid = self.make_user()
+        sid = self.mgr.create_session(uid)
+        snap1 = self.mgr.get_user_snapshot(uid)
+        self.mgr.append_message(uid, sid, "user", "今天练了腿")
+        self.assertIs(self.mgr.get_user_snapshot(uid), snap1)
+
+    def test_invalidate_user_clears_all_weight_variants(self):
+        """B1-5：invalidate_user 删除该用户全部 weight_days 变体。"""
+        uid = self.make_user()
+        self.mgr.get_user_snapshot(uid, weight_days=7)
+        self.mgr.get_user_snapshot(uid, weight_days=14)
+        self.assertEqual(len(self.mgr._snapshot_cache), 2)
+
+        self.mgr.invalidate_user(uid)
+        self.assertEqual(len(self.mgr._snapshot_cache), 0)
+        snap = self.mgr.get_user_snapshot(uid, weight_days=7)
+        self.assertIsNot(snap, self.mgr.get_user_snapshot(uid, weight_days=14))
+
+    def test_invalidate_user_does_not_touch_other_users(self):
+        a, b = self.make_user("alice"), self.make_user("bob")
+        snap_b = self.mgr.get_user_snapshot(b)
+        self.mgr.get_user_snapshot(a)
+        self.mgr.invalidate_user(a)
+        self.assertIs(self.mgr.get_user_snapshot(b), snap_b)  # b 的缓存仍在
+
+    def test_snapshot_cache_lru_eviction(self):
+        """B1-5：超 SNAPSHOT_CACHE_MAX_ENTRIES 淘汰最久未用的条目。"""
+        first_uid = None
+        for i in range(SNAPSHOT_CACHE_MAX_ENTRIES + 4):
+            uid = repo.create_user(f"u{i}", f"h{i}")
+            if first_uid is None:
+                first_uid = uid
+            self.mgr.get_user_snapshot(uid)
+
+        self.assertEqual(len(self.mgr._snapshot_cache),
+                         SNAPSHOT_CACHE_MAX_ENTRIES)
+        self.assertNotIn((first_uid, 7), self.mgr._snapshot_cache)  # 最老已淘汰
+        # 重取最老用户：重新计算（不是原对象），且淘汰后仍不超上限
+        snap = self.mgr.get_user_snapshot(first_uid)  # 重新计算，能组装即可
+        self.assertIsNone(snap.profile)
+        self.assertEqual(len(self.mgr._snapshot_cache),
+                         SNAPSHOT_CACHE_MAX_ENTRIES)
+
+    def test_snapshot_cache_ttl_expiry(self):
+        """B1-5：TTL（SNAPSHOT_TTL_SECONDS）过期后重取是新对象。"""
+        uid = self.make_user()
+        with mock.patch("memory.manager.time.monotonic") as mono:
+            mono.return_value = 1000.0
+            snap1 = self.mgr.get_user_snapshot(uid)
+            mono.return_value = 1000.0 + SNAPSHOT_TTL_SECONDS - 1  # 未过期
+            self.assertIs(self.mgr.get_user_snapshot(uid), snap1)
+            mono.return_value = 1000.0 + SNAPSHOT_TTL_SECONDS + 1  # 已过期
+            snap2 = self.mgr.get_user_snapshot(uid)
+        self.assertIsNot(snap1, snap2)
 
 
 if __name__ == "__main__":

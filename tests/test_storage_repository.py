@@ -162,6 +162,46 @@ class TestIdempotentUpserts(RepositoryTestBase):
         self.assertFalse(repo.list_checkins(u2)[0]["workout_done"])
 
 
+class TestBodyRecordOrderLimit(RepositoryTestBase):
+    """1C/B1-6：`list_body_records(order, limit)` 语义化；`days` 为废弃别名。"""
+
+    def setUp(self):
+        super().setUp()
+        self.uid = self.make_user()
+        self.dates = [date(2026, 11, d) for d in (1, 3, 5)]
+        for i, d in enumerate(self.dates):
+            repo.upsert_body_record(self.uid, d, weight_kg=70.0 + i)
+
+    def test_order_asc_by_default(self):
+        records = repo.list_body_records(self.uid)
+        self.assertEqual([r["date"] for r in records], self.dates)
+
+    def test_order_desc(self):
+        records = repo.list_body_records(self.uid, order="desc")
+        self.assertEqual([r["date"] for r in records], self.dates[::-1])
+
+    def test_limit_caps_results(self):
+        records = repo.list_body_records(self.uid, order="asc", limit=2)
+        self.assertEqual([r["date"] for r in records], self.dates[:2])
+
+    def test_invalid_order_raises(self):
+        with self.assertRaises(DomainError):
+            repo.list_body_records(self.uid, order="newest")
+
+    def test_limit_zero_or_negative_raises(self):
+        for bad in (0, -1):
+            with self.assertRaises(DomainError):
+                repo.list_body_records(self.uid, limit=bad)
+
+    def test_days_alias_keeps_legacy_behavior(self):
+        """days=N 复刻旧行为：未显式 order 时倒序 + 限 N 条（保留一个版本）。"""
+        records = repo.list_body_records(self.uid, days=2)
+        self.assertEqual([r["date"] for r in records], self.dates[::-1][:2])
+        # 显式 order 优先于 days 的默认倒序
+        records = repo.list_body_records(self.uid, days=2, order="asc")
+        self.assertEqual([r["date"] for r in records], self.dates[:2])
+
+
 class TestPlans(RepositoryTestBase):
     def test_plan_versioning(self):
         uid = self.make_user()
