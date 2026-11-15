@@ -121,6 +121,33 @@ def _mp_supersede(args):
         return (os.getpid(), f"{type(e).__name__}: {e}")
 
 
+# ---------------------------------------------------------------------------
+# Alembic 助手（模块级）：迁移用例共用，经 env.py 读 DATABASE_URL
+# ---------------------------------------------------------------------------
+
+def _alembic_cfg():
+    from alembic.config import Config
+    ini = os.path.join(os.path.dirname(__file__), "..",
+                       "storage", "migrations", "alembic.ini")
+    cfg = Config(os.path.abspath(ini))
+    cfg.set_main_option("script_location",
+                        os.path.dirname(os.path.abspath(ini)))
+    return cfg
+
+
+def _run_with_db_url(action):
+    """迁移用例临时把 DATABASE_URL 指向 PG，finally 恢复（防环境污染）。"""
+    old = os.environ.get("DATABASE_URL")
+    os.environ["DATABASE_URL"] = TEST_POSTGRES_URL
+    try:
+        action()
+    finally:
+        if old is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = old
+
+
 def _mp_create_plan(args):
     """worker（1B/B1-3）：并发 create_plan。返回 (pid, 新计划 id 或 None, 错误)。"""
     i, uid = args
@@ -149,13 +176,17 @@ class PostgresTestBase(unittest.TestCase):
 
     THREADS = 4
 
+    # 迁移用例（TestPgMigration/TestPg1BMigration）从空 schema 走 Alembic
+    # 建表，禁止基类 create_all（新模型产物会让迁移 ADD COLUMN 撞重复列）
+    ALEMBIC_MANAGED = False
+
     def setUp(self):
         if not PG_AVAILABLE:
             self.fail(f"TEST_POSTGRES_REQUIRED 已置位但 Postgres 不可用：{PG_SKIP_REASON}")
         _reset_schema(TEST_POSTGRES_URL)
         self.factory = EngineFactory(TEST_POSTGRES_URL)
         # repository 用例依赖表结构（迁移用例除外，它们走 Alembic 建表）
-        if not isinstance(self, TestPgMigration):
+        if not self.ALEMBIC_MANAGED:
             Base.metadata.create_all(self.factory.engine)
             # R-1A-17/23：预热 THREADS 条热连接。必须"同时持有再统一 close"——
             # 顺序 connect().close() 不会积连接（实测池中仅 0~1 条），其余线程
@@ -202,38 +233,19 @@ class PostgresTestBase(unittest.TestCase):
 class TestPgMigration(PostgresTestBase):
     """B1-9：Postgres 迁移三路径（空 schema 建表 / 无漂移 / 回滚）。"""
 
-    def _alembic_cfg(self):
-        from alembic.config import Config
-        ini = os.path.join(os.path.dirname(__file__), "..",
-                           "storage", "migrations", "alembic.ini")
-        cfg = Config(os.path.abspath(ini))
-        cfg.set_main_option("script_location",
-                            os.path.dirname(os.path.abspath(ini)))
-        return cfg
+    ALEMBIC_MANAGED = True
 
     def _upgrade(self, revision="head"):
         from alembic import command
-        command.upgrade(self._alembic_cfg(), revision)
+        command.upgrade(_alembic_cfg(), revision)
 
     def _downgrade(self, revision):
         from alembic import command
-        command.downgrade(self._alembic_cfg(), revision)
-
-    def _run_with_db_url(self, action):
-        """迁移用例临时把 DATABASE_URL 指向 PG，finally 恢复（防环境污染）。"""
-        old = os.environ.get("DATABASE_URL")
-        os.environ["DATABASE_URL"] = TEST_POSTGRES_URL
-        try:
-            action()
-        finally:
-            if old is None:
-                os.environ.pop("DATABASE_URL", None)
-            else:
-                os.environ["DATABASE_URL"] = old
+        command.downgrade(_alembic_cfg(), revision)
 
     def test_fresh_schema_upgrade_creates_all_tables(self):
         from sqlalchemy import create_engine, inspect
-        self._run_with_db_url(lambda: self._upgrade())
+        _run_with_db_url(lambda: self._upgrade())
         engine = create_engine(TEST_POSTGRES_URL)
         tables = set(inspect(engine).get_table_names())
         expected = {"users", "user_profiles", "body_records", "workout_plans",
@@ -244,8 +256,8 @@ class TestPgMigration(PostgresTestBase):
 
     def test_upgrade_then_check_no_drift(self):
         from alembic import command
-        self._run_with_db_url(lambda: (self._upgrade(),
-                                       command.check(self._alembic_cfg())))
+        _run_with_db_url(lambda: (self._upgrade(),
+                                  command.check(_alembic_cfg())))
 
     def test_downgrade_base_drops_all_business_tables(self):
         """R-1A-22：回滚须删全部 9 张业务表，alembic_version 保留。"""
@@ -253,7 +265,7 @@ class TestPgMigration(PostgresTestBase):
         def action():
             self._upgrade()
             self._downgrade("base")
-        self._run_with_db_url(action)
+        _run_with_db_url(action)
         engine = create_engine(TEST_POSTGRES_URL)
         tables = set(inspect(engine).get_table_names())
         self.assertEqual(tables, {"alembic_version"},
@@ -441,32 +453,18 @@ class TestPg1BMigration(PostgresTestBase):
 
     与 SQLite 侧 tests/test_migrations.py::Test1BDataCleanup 成对，
     重点验证方言分支（布尔谓词 IS TRUE / = 1）与部分唯一索引在 PG 生效。
+    ALEMBIC_MANAGED 置位使基类豁免 create_all（迁移用例须从空 schema 走
+    Alembic 建表，create_all 的新模型产物会让迁移 ADD COLUMN 撞重复列）。
     """
 
-    def _alembic_cfg(self):
-        from alembic.config import Config
-        ini = os.path.join(os.path.dirname(__file__), "..",
-                           "storage", "migrations", "alembic.ini")
-        cfg = Config(os.path.abspath(ini))
-        cfg.set_main_option("script_location",
-                            os.path.dirname(os.path.abspath(ini)))
-        return cfg
-
-    def _run_with_db_url(self, action):
-        old = os.environ.get("DATABASE_URL")
-        os.environ["DATABASE_URL"] = TEST_POSTGRES_URL
-        try:
-            action()
-        finally:
-            if old is None:
-                os.environ.pop("DATABASE_URL", None)
-            else:
-                os.environ["DATABASE_URL"] = old
+    ALEMBIC_MANAGED = True
 
     def _seed_dirty(self):
         """baseline 建旧结构 + 脏数据（psycopg 裸连，不经 SQLAlchemy）。"""
         from alembic import command
-        command.upgrade(self._alembic_cfg(), "4d821b2af0c9")
+        # alembic 经 env.py 读 DATABASE_URL，须包 _run_with_db_url
+        _run_with_db_url(
+            lambda: command.upgrade(_alembic_cfg(), "4d821b2af0c9"))
         with psycopg.connect(PSYCOPG_URL, autocommit=True) as c:
             c.execute("INSERT INTO users (id, username, password_hash,"
                       " created_at) VALUES (1, 'u1', 'h',"
@@ -490,8 +488,7 @@ class TestPg1BMigration(PostgresTestBase):
     def test_dirty_db_dedup_renumber_and_partial_unique(self):
         self._seed_dirty()
         from alembic import command
-        self._run_with_db_url(lambda: command.upgrade(self._alembic_cfg(),
-                                                      "head"))
+        _run_with_db_url(lambda: command.upgrade(_alembic_cfg(), "head"))
         with psycopg.connect(PSYCOPG_URL) as c:
             profs = c.execute("SELECT id, user_id, schema_version, is_current"
                               " FROM user_profiles ORDER BY id").fetchall()
@@ -524,9 +521,9 @@ class TestPg1BMigration(PostgresTestBase):
     def test_1b_downgrade_restores_shape(self):
         from alembic import command
         def action():
-            command.upgrade(self._alembic_cfg(), "head")
-            command.downgrade(self._alembic_cfg(), "-1")
-        self._run_with_db_url(action)
+            command.upgrade(_alembic_cfg(), "head")
+            command.downgrade(_alembic_cfg(), "-1")
+        _run_with_db_url(action)
         from sqlalchemy import create_engine, inspect
         engine = create_engine(TEST_POSTGRES_URL)
         insp = inspect(engine)
@@ -549,7 +546,7 @@ class TestPgSaveProfileRace(PostgresTestBase):
     def test_expected_version_conflict_single_winner(self):
         """四线程持同一 expected_version 竞争：恰好一个胜出，败者 ConflictError。"""
         uid = self.make_user()
-        repo.save_profile(uid, {"v": 1})  # schema_version=1
+        repo.save_profile(uid, {"v": 1}, factory=self.factory)  # schema_version=1
 
         results = [None] * self.THREADS
         barrier = threading.Barrier(self.THREADS)
@@ -640,9 +637,11 @@ class TestPgCreatePlanRace(PostgresTestBase):
         self.run_threads(lambda i: repo.create_plan(uid, {"week": i + 1},
                                                     factory=self.factory))
         versions = self._plan_versions(uid)
-        self.assertEqual(sorted(versions), list(range(1, self.THREADS + 2)),
+        self.assertEqual(sorted(v for v, _ in versions),
+                         list(range(1, self.THREADS + 2)),
                          "plan_version 必须单调不重不漏")
-        self.assertEqual(len(versions), self.THREADS + 1)
+        self.assertEqual([s for _, s in versions].count("active"), 1,
+                         "并发建计划必须收敛唯一 active")
 
     def _plan_versions(self, uid):
         from sqlalchemy import select as _select
