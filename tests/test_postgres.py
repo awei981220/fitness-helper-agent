@@ -170,6 +170,20 @@ def _mp_add_log_key(args):
         return (os.getpid(), None, f"{type(e).__name__}: {e}")
 
 
+def _mp_save_profile(args):
+    """worker（1B/B1-3，R-1B-02）：expected_version 竞争写档案。
+
+    返回 (pid, None 或 "异常类型: 信息")。
+    """
+    i, uid = args
+    try:
+        repo.save_profile(uid, {"v": i}, expected_version=1,
+                          factory=_worker_factory)
+        return (os.getpid(), None)
+    except Exception as e:  # noqa: BLE001 —— 跨进程回传错误描述
+        return (os.getpid(), f"{type(e).__name__}: {e}")
+
+
 @unittest.skipUnless(PG_AVAILABLE or REQUIRED, PG_SKIP_REASON)
 class PostgresTestBase(unittest.TestCase):
     """注入独立 EngineFactory（不经全局缓存），每个用例重置 schema。"""
@@ -593,6 +607,44 @@ class TestPgSaveProfileRace(PostgresTestBase):
                          "schema_version 必须单调不重不漏")
         self.assertEqual(len([h for h in history if h["is_current"]]), 1)
 
+    def test_concurrent_first_write_single_winner(self):
+        """R-1B-03：空档案并发首写撞部分唯一索引——恰好一个胜出。
+
+        无存量 current 行：四线程同时"无行→插入"，先提交者胜出，
+        其余撞 uq_profiles_user_current 收 ConflictError。
+        """
+        uid = self.make_user()
+
+        results = [None] * self.THREADS
+        barrier = threading.Barrier(self.THREADS)
+
+        def attempt(i):
+            try:
+                barrier.wait(timeout=10)
+                repo.save_profile(uid, {"v": i}, factory=self.factory)
+                results[i] = ("ok", None)
+            except Exception as e:  # noqa: BLE001
+                results[i] = ("err", e)
+
+        threads = [threading.Thread(target=attempt, args=(i,))
+                   for i in range(self.THREADS)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        winners = [i for i, r in enumerate(results) if r[0] == "ok"]
+        errors = [r[1] for r in results if r[0] == "err"]
+        self.assertEqual(len(winners), 1, "首写撞唯一索引必须恰好一个胜出")
+        self.assertEqual(len(errors), self.THREADS - 1)
+        for e in errors:
+            self.assertIsInstance(e, ConflictError, f"败者必须收 ConflictError: {e!r}")
+        profile = repo.get_current_profile(uid, factory=self.factory)
+        self.assertEqual(profile, {"v": winners[0]})
+        history = repo.list_profile_history(uid, factory=self.factory)
+        self.assertEqual([h["version"] for h in history], [1])
+        self.assertEqual(len([h for h in history if h["is_current"]]), 1)
+
 
 class TestPgCreatePlanRace(PostgresTestBase):
     """1B/B1-3：Postgres 行锁 + 部分唯一索引下并发 create_plan 收敛。"""
@@ -759,6 +811,45 @@ class TestPgMultiprocessRace1B(PostgresTestBase):
             ).scalar()
         self.assertEqual(n, 1, "多进程同 key 必须收敛为一行")
         self.assertIn(note, {f"mp-{i}" for i in range(self.THREADS)})
+
+    def test_mp_save_profile_expected_version_single_winner(self):
+        """R-1B-02：多进程 expected_version 竞争——父进程持有 current 行行锁，
+        子进程全部阻塞；放锁后恰好一个胜出，其余 EPQ 跳过路径收 ConflictError。"""
+        from concurrent.futures import ProcessPoolExecutor
+        from sqlalchemy import select as _select
+        from storage.models import UserProfile as _Profile
+        uid = self.make_user()
+        repo.save_profile(uid, {"v": 0}, factory=self.factory)  # schema_version=1
+        blocker = self.factory.sessionmaker()
+        # 持有 current 行行锁：子进程的 FOR UPDATE 全部阻塞（确定性竞争）
+        blocker.execute(_select(_Profile).where(
+            _Profile.user_id == uid,
+            _Profile.is_current.is_(True)).with_for_update())
+        blocker.flush()
+        try:
+            with ProcessPoolExecutor(max_workers=self.THREADS,
+                                     initializer=_mp_init,
+                                     initargs=(TEST_POSTGRES_URL,)) as ex:
+                futures = [ex.submit(_mp_save_profile, (i, uid))
+                           for i in range(self.THREADS)]
+                time.sleep(2.5)  # 等子进程全部撞上持锁行
+                blocker.commit()
+                results = [f.result() for f in futures]
+        finally:
+            blocker.close()
+        pids = {r[0] for r in results}
+        self.assertGreaterEqual(len(pids), 2,  # R-1A-25：进程多样性防退化
+                                f"多进程用例必须真实多进程: {results}")
+        winners = [r for r in results if r[1] is None]
+        conflicts = [r for r in results
+                     if r[1] and r[1].startswith("ConflictError")]
+        self.assertEqual(len(winners), 1, f"乐观锁竞争必须恰好一个胜出: {results}")
+        self.assertEqual(len(conflicts), self.THREADS - 1)
+        profile = repo.get_current_profile(uid, factory=self.factory)
+        self.assertIsNotNone(profile)
+        history = repo.list_profile_history(uid, factory=self.factory)
+        self.assertEqual(sorted(h["version"] for h in history), [1, 2])
+        self.assertEqual(len([h for h in history if h["is_current"]]), 1)
 
 
 if __name__ == "__main__":

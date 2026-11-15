@@ -1,9 +1,14 @@
-"""Alembic 迁移测试（1A/B1-9）。
+"""Alembic 迁移测试（1A/B1-9，1B 扩展）。
 
-覆盖三条路径（验收标准）：
+覆盖路径（验收标准）：
 1. 空库 upgrade head：9 表 + 索引建齐，alembic_version 盖章；
-2. v0.5 旧库（create_all 构造）upgrade head：不报错、不重复建表、数据保留；
-3. upgrade → downgrade -1：表被正确回滚。
+2. v0.5 旧库 upgrade head：不报错、不重复建表、数据保留。
+   旧库两种等价构造：(a) 经 baseline 迁移建旧结构（TestUpgradeFromV05Db）；
+   (b) 手工 DDL 精确复刻 create_all 产物（TestUpgradeFromCreateAllV05Db，
+   R-1B-04——models 演进后 create_all 产物不再等价 v0.5，baseline 的
+   "已有表/索引跳过"幂等分支须经手工 DDL 用例覆盖）；
+3. upgrade → downgrade：表/列/索引被正确回滚；
+4. 1B：脏数据清理重排、部分唯一索引生效、索引形状、alembic check 无漂移。
 
 运行方式（在项目根目录）：
     python -m unittest tests.test_migrations -v
@@ -94,6 +99,148 @@ class TestUpgradeFromV05Db(MigrationTestBase):
         with engine.connect() as c:
             rows = c.execute(text("SELECT username FROM users")).fetchall()
         self.assertEqual(rows[0][0], "alice")  # 旧数据保留
+        engine.dispose()
+
+
+class TestUpgradeFromCreateAllV05Db(MigrationTestBase):
+    """R-1B-04：真实 v0.5 旧库（create_all 产物形状）upgrade 路径。
+
+    baseline 的"已有表/索引跳过"幂等分支面向 create_all 时代旧库；models
+    演进后 create_all 产物不再等价 v0.5，故以手工 DDL 精确复刻 v0.5 九表
+    结构（与 baseline 迁移建表语句同形），保住该分支覆盖：upgrade 不报错、
+    不重复建表、数据保留、1B 新对象照常叠加。
+    """
+
+    # v0.5 create_all 产物（对照 baseline 迁移的建表语句逐表复刻）
+    V05_DDL = (
+        """CREATE TABLE users (
+             id INTEGER NOT NULL PRIMARY KEY,
+             username VARCHAR(64) NOT NULL,
+             password_hash VARCHAR(256) NOT NULL,
+             created_at DATETIME NOT NULL,
+             UNIQUE (username))""",
+        """CREATE TABLE body_records (
+             id INTEGER NOT NULL PRIMARY KEY,
+             user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             record_date DATE NOT NULL,
+             weight_kg FLOAT NOT NULL,
+             body_fat_pct FLOAT,
+             waist_cm FLOAT,
+             created_at DATETIME NOT NULL,
+             CONSTRAINT uq_body_user_date UNIQUE (user_id, record_date))""",
+        "CREATE INDEX ix_body_records_user_id ON body_records (user_id)",
+        """CREATE TABLE checkins (
+             id INTEGER NOT NULL PRIMARY KEY,
+             user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             checkin_date DATE NOT NULL,
+             workout_done BOOLEAN NOT NULL,
+             diet_followed BOOLEAN NOT NULL,
+             weight_kg FLOAT,
+             note TEXT,
+             created_at DATETIME NOT NULL,
+             CONSTRAINT uq_checkin_user_date UNIQUE (user_id, checkin_date))""",
+        "CREATE INDEX ix_checkins_user_id ON checkins (user_id)",
+        """CREATE TABLE conversation_sessions (
+             id INTEGER NOT NULL PRIMARY KEY,
+             user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             started_at DATETIME NOT NULL,
+             ended_at DATETIME,
+             summary TEXT)""",
+        """CREATE INDEX ix_conversation_sessions_user_id
+             ON conversation_sessions (user_id)""",
+        """CREATE TABLE memory_entries (
+             id INTEGER NOT NULL PRIMARY KEY,
+             user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             kind VARCHAR(16) NOT NULL,
+             content TEXT NOT NULL,
+             source VARCHAR(16) NOT NULL,
+             confidence FLOAT NOT NULL,
+             created_at DATETIME NOT NULL,
+             updated_at DATETIME NOT NULL,
+             superseded_by INTEGER REFERENCES memory_entries(id))""",
+        "CREATE INDEX ix_memory_entries_user_id ON memory_entries (user_id)",
+        "CREATE INDEX ix_memory_user_kind ON memory_entries (user_id, kind)",
+        """CREATE TABLE user_profiles (
+             id INTEGER NOT NULL PRIMARY KEY,
+             user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             profile_json JSON NOT NULL,
+             schema_version INTEGER NOT NULL,
+             is_current BOOLEAN NOT NULL,
+             created_at DATETIME NOT NULL)""",
+        """CREATE INDEX ix_profiles_user_current
+             ON user_profiles (user_id, is_current)""",
+        "CREATE INDEX ix_user_profiles_user_id ON user_profiles (user_id)",
+        """CREATE TABLE workout_plans (
+             id INTEGER NOT NULL PRIMARY KEY,
+             user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             plan_json JSON NOT NULL,
+             plan_version INTEGER NOT NULL,
+             status VARCHAR(16) NOT NULL,
+             created_at DATETIME NOT NULL,
+             activated_at DATETIME)""",
+        "CREATE INDEX ix_plans_user_status ON workout_plans (user_id, status)",
+        "CREATE INDEX ix_workout_plans_user_id ON workout_plans (user_id)",
+        """CREATE TABLE messages (
+             id INTEGER NOT NULL PRIMARY KEY,
+             session_id INTEGER NOT NULL
+               REFERENCES conversation_sessions(id) ON DELETE CASCADE,
+             role VARCHAR(16) NOT NULL,
+             content TEXT NOT NULL,
+             created_at DATETIME NOT NULL)""",
+        "CREATE INDEX ix_messages_session ON messages (session_id, created_at)",
+        "CREATE INDEX ix_messages_session_id ON messages (session_id)",
+        """CREATE TABLE workout_logs (
+             id INTEGER NOT NULL PRIMARY KEY,
+             user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             plan_id INTEGER REFERENCES workout_plans(id),
+             session_date DATE NOT NULL,
+             exercise_name VARCHAR(64) NOT NULL,
+             sets_json JSON NOT NULL,
+             rpe FLOAT,
+             duration_min INTEGER,
+             note TEXT,
+             created_at DATETIME NOT NULL)""",
+        "CREATE INDEX ix_logs_user_date ON workout_logs (user_id, session_date)",
+        "CREATE INDEX ix_workout_logs_user_id ON workout_logs (user_id)",
+    )
+
+    def test_create_all_shaped_db_upgrades_and_keeps_data(self):
+        engine = create_engine(f"sqlite:///{self.tmp.name}")
+        with engine.connect() as c:
+            for stmt in self.V05_DDL:
+                c.execute(text(stmt))
+            c.execute(text("INSERT INTO users (username, password_hash,"
+                           " created_at)"
+                           " VALUES ('alice', 'h', '2026-11-12 00:00:00')"))
+            c.execute(text("INSERT INTO user_profiles (user_id, profile_json,"
+                           " schema_version, is_current, created_at)"
+                           " VALUES (1, '{\"goal\": \"cut\"}', 1, 1,"
+                           " '2026-11-12 00:00:00')"))
+            c.execute(text("INSERT INTO workout_plans (user_id, plan_json,"
+                           " plan_version, status, created_at)"
+                           " VALUES (1, '{\"week\": 1}', 3, 'active',"
+                           " '2026-11-12 00:00:00')"))
+            c.commit()
+        engine.dispose()
+
+        self.upgrade()  # baseline 幂等跳过 + 1B 叠加，均不得报错
+
+        engine = create_engine(f"sqlite:///{self.tmp.name}")
+        insp = inspect(engine)
+        with engine.connect() as c:
+            rows = c.execute(text("SELECT username FROM users")).fetchall()
+            profs = c.execute(text("SELECT profile_json, schema_version,"
+                                   " is_current FROM user_profiles")).fetchall()
+            plans = c.execute(text("SELECT plan_version, status"
+                                   " FROM workout_plans")).fetchall()
+        self.assertEqual(rows[0][0], "alice")          # 旧数据保留
+        self.assertEqual(profs[0][1:], (1, True))      # 标志不动
+        self.assertEqual(plans[0], (1, "active"))      # plan_version 重排 1..N
+        # 1B 新对象照常叠加：幂等键列 + 唯一索引
+        cols = [c_["name"] for c_ in insp.get_columns("workout_logs")]
+        self.assertIn("idempotency_key", cols)
+        names = {i["name"] for i in insp.get_indexes("user_profiles")}
+        self.assertIn("uq_profiles_user_current", names)
         engine.dispose()
 
 

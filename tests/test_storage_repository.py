@@ -78,6 +78,56 @@ class TestProfiles(RepositoryTestBase):
         uid = self.make_user()
         self.assertIsNone(repo.get_current_profile(uid))
 
+    # ---- 1B/B1-3：schema_version 单调 + expected_version 乐观锁 ----
+
+    def _current_row(self, uid):
+        with session_scope() as s:
+            return s.execute(
+                select(UserProfile).where(
+                    UserProfile.user_id == uid,
+                    UserProfile.is_current.is_(True))).scalars().one()
+
+    def test_schema_version_auto_increments(self):
+        uid = self.make_user()
+        repo.save_profile(uid, {"v": 1})
+        repo.save_profile(uid, {"v": 2})
+        repo.save_profile(uid, {"v": 3})
+        row = self._current_row(uid)
+        self.assertEqual(row.schema_version, 3)
+        history = repo.list_profile_history(uid)
+        self.assertEqual([h["version"] for h in history], [3, 2, 1])
+
+    def test_schema_version_explicit_honored(self):
+        uid = self.make_user()
+        repo.save_profile(uid, {"v": 1}, schema_version=7)
+        self.assertEqual(self._current_row(uid).schema_version, 7)
+
+    def test_expected_version_mismatch_raises_conflict(self):
+        uid = self.make_user()
+        repo.save_profile(uid, {"v": 1})  # schema_version=1
+        with self.assertRaises(ConflictError):
+            repo.save_profile(uid, {"v": 2}, expected_version=99)
+        # 失败写入不得留痕：仍是 v1 为 current
+        self.assertEqual(self._current_row(uid).schema_version, 1)
+
+    def test_expected_version_match_saves(self):
+        uid = self.make_user()
+        repo.save_profile(uid, {"v": 1})
+        repo.save_profile(uid, {"v": 2}, expected_version=1)
+        row = self._current_row(uid)
+        self.assertEqual(row.schema_version, 2)
+        self.assertEqual(row.profile_json, {"v": 2})
+
+    def test_expected_version_none_skips_check(self):
+        uid = self.make_user()
+        repo.save_profile(uid, {"v": 1})
+        repo.save_profile(uid, {"v": 2}, expected_version=None)  # 兼容旧调用
+        self.assertEqual(self._current_row(uid).schema_version, 2)
+
+    def test_save_profile_missing_user_domain_error(self):
+        with self.assertRaises(DomainError):
+            repo.save_profile(99999, {"v": 1})
+
 
 class TestIdempotentUpserts(RepositoryTestBase):
     def test_body_record_upsert(self):
@@ -120,6 +170,29 @@ class TestPlans(RepositoryTestBase):
 
         active = repo.get_active_plan(uid)
         self.assertEqual(active, {"week": 5})
+
+    # ---- 1B/B1-3：plan_version max+1 单调递增 ----
+
+    def _plan_rows(self, uid):
+        with session_scope() as s:
+            return s.execute(
+                select(WorkoutPlan).where(
+                    WorkoutPlan.user_id == uid)).scalars().all()
+
+    def test_plan_version_increments_monotonically(self):
+        uid = self.make_user()
+        repo.create_plan(uid, {"week": 1})
+        repo.create_plan(uid, {"week": 5})
+        repo.create_plan(uid, {"week": 9})
+        rows = self._plan_rows(uid)
+        self.assertEqual(sorted(r.plan_version for r in rows), [1, 2, 3])
+        active = [r for r in rows if r.status == "active"]
+        self.assertEqual(len(active), 1)
+        self.assertEqual(active[0].plan_json, {"week": 9})
+
+    def test_create_plan_missing_user_domain_error(self):
+        with self.assertRaises(DomainError):
+            repo.create_plan(99999, {"week": 1})
 
 
 class TestSessionOwnership(RepositoryTestBase):
@@ -353,83 +426,6 @@ class TestUserDTO(RepositoryTestBase):
         self.assertIsNone(repo.get_user_by_username("nobody"))
 
 
-class TestProfiles(RepositoryTestBase):
-    """B1-3：schema_version 单调 + expected_version 乐观锁。"""
-
-    def _current_row(self, uid):
-        with session_scope() as s:
-            return s.execute(
-                select(UserProfile).where(
-                    UserProfile.user_id == uid,
-                    UserProfile.is_current.is_(True))).scalars().one()
-
-    def test_schema_version_auto_increments(self):
-        uid = self.make_user()
-        repo.save_profile(uid, {"v": 1})
-        repo.save_profile(uid, {"v": 2})
-        repo.save_profile(uid, {"v": 3})
-        row = self._current_row(uid)
-        self.assertEqual(row.schema_version, 3)
-        history = repo.list_profile_history(uid)
-        self.assertEqual([h["version"] for h in history], [3, 2, 1])
-
-    def test_schema_version_explicit_honored(self):
-        uid = self.make_user()
-        repo.save_profile(uid, {"v": 1}, schema_version=7)
-        self.assertEqual(self._current_row(uid).schema_version, 7)
-
-    def test_expected_version_mismatch_raises_conflict(self):
-        uid = self.make_user()
-        repo.save_profile(uid, {"v": 1})  # schema_version=1
-        with self.assertRaises(ConflictError):
-            repo.save_profile(uid, {"v": 2}, expected_version=99)
-        # 失败写入不得留痕：仍是 v1 为 current
-        self.assertEqual(self._current_row(uid).schema_version, 1)
-
-    def test_expected_version_match_saves(self):
-        uid = self.make_user()
-        repo.save_profile(uid, {"v": 1})
-        repo.save_profile(uid, {"v": 2}, expected_version=1)
-        row = self._current_row(uid)
-        self.assertEqual(row.schema_version, 2)
-        self.assertEqual(row.profile_json, {"v": 2})
-
-    def test_expected_version_none_skips_check(self):
-        uid = self.make_user()
-        repo.save_profile(uid, {"v": 1})
-        repo.save_profile(uid, {"v": 2}, expected_version=None)  # 兼容旧调用
-        self.assertEqual(self._current_row(uid).schema_version, 2)
-
-    def test_save_profile_missing_user_domain_error(self):
-        with self.assertRaises(DomainError):
-            repo.save_profile(99999, {"v": 1})
-
-
-class TestPlans(RepositoryTestBase):
-    """B1-3：plan_version max+1 单调递增。"""
-
-    def _plan_rows(self, uid):
-        with session_scope() as s:
-            return s.execute(
-                select(WorkoutPlan).where(
-                    WorkoutPlan.user_id == uid)).scalars().all()
-
-    def test_plan_version_increments_monotonically(self):
-        uid = self.make_user()
-        repo.create_plan(uid, {"week": 1})
-        repo.create_plan(uid, {"week": 5})
-        repo.create_plan(uid, {"week": 9})
-        rows = self._plan_rows(uid)
-        self.assertEqual(sorted(r.plan_version for r in rows), [1, 2, 3])
-        active = [r for r in rows if r.status == "active"]
-        self.assertEqual(len(active), 1)
-        self.assertEqual(active[0].plan_json, {"week": 9})
-
-    def test_create_plan_missing_user_domain_error(self):
-        with self.assertRaises(DomainError):
-            repo.create_plan(99999, {"week": 1})
-
-
 class TestWorkoutLogIdempotency(RepositoryTestBase):
     """B1-11：按 (user_id, idempotency_key) 幂等，不按 session_date 更新。"""
 
@@ -494,6 +490,45 @@ class TestWorkoutLogIdempotency(RepositoryTestBase):
         with self.assertRaises(PermissionDeniedError):
             repo.add_workout_log(owner, date(2026, 11, 12), "深蹲", sets=[],
                                  plan_id=foreign_plan, idempotency_key="k1")
+
+
+class TestCreatePlanDeadlockMapping(RepositoryTestBase):
+    """R-1B-06：create_plan 的 PG 死锁（40P01）→ ConflictError 映射。
+
+    真实死锁依赖不可控时序，无法稳定构造；本用例以 mock 锁定映射分支
+    （40P01 转 ConflictError 由调用方显式重试；其余 OperationalError 原样上抛）。
+    """
+
+    @staticmethod
+    def _op_error(pgcode):
+        from sqlalchemy.exc import OperationalError
+        from unittest import mock
+        orig = mock.Mock(pgcode=pgcode)
+        return OperationalError("SELECT 1", {}, orig)
+
+    def _patch_scope(self, pgcode):
+        from contextlib import contextmanager
+        from unittest import mock
+        err = self._op_error(pgcode)
+
+        @contextmanager
+        def _boom_scope(*_a, **_kw):
+            raise err
+            yield  # pragma: no cover —— 不可达
+
+        return mock.patch.object(repo, "session_scope", _boom_scope)
+
+    def test_deadlock_40p01_mapped_to_conflict(self):
+        with self._patch_scope("40P01"):
+            with self.assertRaises(ConflictError):
+                repo.create_plan(1, {"week": 1})
+
+    def test_other_operational_error_reraised(self):
+        with self._patch_scope("57P01"):  # 管理员终止等非死锁错误
+            with self.assertRaises(Exception) as cm:
+                repo.create_plan(1, {"week": 1})
+        from sqlalchemy.exc import OperationalError
+        self.assertIsInstance(cm.exception, OperationalError)
 
 
 if __name__ == "__main__":
