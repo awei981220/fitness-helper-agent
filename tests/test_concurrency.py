@@ -23,8 +23,11 @@ from datetime import date, timedelta
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # 支持单模块运行（R-1A-15）
 
+from sqlalchemy import select, func
+
 from storage import repository as repo
-from storage.engine import init_db
+from storage.engine import init_db, session_scope
+from storage.models import UserProfile, WorkoutLog, WorkoutPlan
 from _support import reset_engine
 
 
@@ -113,6 +116,66 @@ class TestConcurrentBodyRecords(ConcurrencyTestBase):
         self.assertTrue(any(
             abs(records[0]["weight_kg"] - (70.0 - i * 0.1)) < 1e-6
             for i in range(self.THREADS)))
+
+
+class TestConcurrentProfiles(ConcurrencyTestBase):
+    """B1-3：并发 save_profile 收敛——恰好一个 current、版本单调 1..N。
+
+    说明：SQLite 线程用例在 pool_size=1 下实际串行（R-1A-06），验证收敛
+    语义；真实并行竞争（败者 ConflictError）由 1B-PG 多进程用例覆盖。
+    """
+
+    def test_concurrent_save_profile_single_current_monotonic(self):
+        uid = repo.create_user("race-profile", "h")
+        self.run_threads(lambda i: repo.save_profile(uid, {"v": i}))
+        with session_scope() as s:
+            rows = s.execute(select(UserProfile).where(
+                UserProfile.user_id == uid)).scalars().all()
+        currents = [r for r in rows if r.is_current]
+        self.assertEqual(len(currents), 1, "并发写档案必须收敛唯一 current")
+        versions = sorted(r.schema_version for r in rows)
+        self.assertEqual(versions, list(range(1, self.THREADS + 1)),
+                         "schema_version 必须单调不重不漏")
+
+
+class TestConcurrentPlans(ConcurrencyTestBase):
+    """B1-3：并发 create_plan 收敛——恰好一个 active、版本单调 1..N。"""
+
+    def test_concurrent_create_plan_single_active_monotonic(self):
+        uid = repo.create_user("race-plan", "h")
+        self.run_threads(lambda i: repo.create_plan(uid, {"week": i}))
+        with session_scope() as s:
+            rows = s.execute(select(WorkoutPlan).where(
+                WorkoutPlan.user_id == uid)).scalars().all()
+        actives = [r for r in rows if r.status == "active"]
+        self.assertEqual(len(actives), 1, "并发建计划必须收敛唯一 active")
+        versions = sorted(r.plan_version for r in rows)
+        self.assertEqual(versions, list(range(1, self.THREADS + 1)),
+                         "plan_version 必须单调不重不漏")
+
+
+class TestConcurrentWorkoutLogByKey(ConcurrencyTestBase):
+    """B1-11：并发同幂等键收敛为一行（重试更新路径）。"""
+
+    def test_concurrent_same_key_converges_to_one_row(self):
+        uid = repo.create_user("race-log", "h")
+        d = date(2026, 11, 12)
+        self.run_threads(lambda i: repo.add_workout_log(
+            uid, d, "深蹲", sets=[{"reps": 5 + i}], idempotency_key="race-key"))
+        with session_scope() as s:
+            n = s.execute(select(func.count()).select_from(WorkoutLog).where(
+                WorkoutLog.user_id == uid)).scalar()
+        self.assertEqual(n, 1, "并发同 key 必须收敛为一行")
+
+    def test_concurrent_distinct_keys_all_land(self):
+        uid = repo.create_user("race-log2", "h")
+        d = date(2026, 11, 12)
+        self.run_threads(lambda i: repo.add_workout_log(
+            uid, d, "深蹲", sets=[], idempotency_key=f"key-{i}"))
+        with session_scope() as s:
+            n = s.execute(select(func.count()).select_from(WorkoutLog).where(
+                WorkoutLog.user_id == uid)).scalar()
+        self.assertEqual(n, self.THREADS, "不同 key 各落一行")
 
 
 if __name__ == "__main__":

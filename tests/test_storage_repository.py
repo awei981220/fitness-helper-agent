@@ -23,7 +23,7 @@ from storage.engine import init_db, session_scope
 from storage.errors import (
     ConflictError, DomainError, NotFoundError, PermissionDeniedError,
 )
-from storage.models import WorkoutLog
+from storage.models import UserProfile, WorkoutLog, WorkoutPlan
 from _support import reset_engine
 
 
@@ -325,6 +325,175 @@ class TestWorkoutLogOwnership(RepositoryTestBase):
         log_id = repo.add_workout_log(uid, date(2026, 11, 12), "深蹲",
                                       sets=[{"reps": 5}], plan_id=plan_id)
         self.assertIsInstance(log_id, int)
+
+
+class TestUserDTO(RepositoryTestBase):
+    """B1-7：DTO 收口——password_hash 只能经认证专用 DTO 到达 auth 层。"""
+
+    def test_get_user_returns_public_dto(self):
+        uid = self.make_user()
+        u = repo.get_user(uid)
+        self.assertIsInstance(u, repo.UserPublic)
+        self.assertEqual(u.id, uid)
+        self.assertEqual(u.username, "alice")
+        self.assertIsNotNone(u.created_at)
+        self.assertFalse(hasattr(u, "password_hash"))
+
+    def test_get_user_missing_returns_none(self):
+        self.assertIsNone(repo.get_user(99999))
+
+    def test_get_user_by_username_returns_auth_dto(self):
+        uid = self.make_user()
+        u = repo.get_user_by_username("alice")
+        self.assertIsInstance(u, repo.UserAuthDTO)
+        self.assertEqual(u.id, uid)
+        self.assertEqual(u.password_hash, "hash_alice")
+
+    def test_get_user_by_username_missing_returns_none(self):
+        self.assertIsNone(repo.get_user_by_username("nobody"))
+
+
+class TestProfiles(RepositoryTestBase):
+    """B1-3：schema_version 单调 + expected_version 乐观锁。"""
+
+    def _current_row(self, uid):
+        with session_scope() as s:
+            return s.execute(
+                select(UserProfile).where(
+                    UserProfile.user_id == uid,
+                    UserProfile.is_current.is_(True))).scalars().one()
+
+    def test_schema_version_auto_increments(self):
+        uid = self.make_user()
+        repo.save_profile(uid, {"v": 1})
+        repo.save_profile(uid, {"v": 2})
+        repo.save_profile(uid, {"v": 3})
+        row = self._current_row(uid)
+        self.assertEqual(row.schema_version, 3)
+        history = repo.list_profile_history(uid)
+        self.assertEqual([h["version"] for h in history], [3, 2, 1])
+
+    def test_schema_version_explicit_honored(self):
+        uid = self.make_user()
+        repo.save_profile(uid, {"v": 1}, schema_version=7)
+        self.assertEqual(self._current_row(uid).schema_version, 7)
+
+    def test_expected_version_mismatch_raises_conflict(self):
+        uid = self.make_user()
+        repo.save_profile(uid, {"v": 1})  # schema_version=1
+        with self.assertRaises(ConflictError):
+            repo.save_profile(uid, {"v": 2}, expected_version=99)
+        # 失败写入不得留痕：仍是 v1 为 current
+        self.assertEqual(self._current_row(uid).schema_version, 1)
+
+    def test_expected_version_match_saves(self):
+        uid = self.make_user()
+        repo.save_profile(uid, {"v": 1})
+        repo.save_profile(uid, {"v": 2}, expected_version=1)
+        row = self._current_row(uid)
+        self.assertEqual(row.schema_version, 2)
+        self.assertEqual(row.profile_json, {"v": 2})
+
+    def test_expected_version_none_skips_check(self):
+        uid = self.make_user()
+        repo.save_profile(uid, {"v": 1})
+        repo.save_profile(uid, {"v": 2}, expected_version=None)  # 兼容旧调用
+        self.assertEqual(self._current_row(uid).schema_version, 2)
+
+    def test_save_profile_missing_user_domain_error(self):
+        with self.assertRaises(DomainError):
+            repo.save_profile(99999, {"v": 1})
+
+
+class TestPlans(RepositoryTestBase):
+    """B1-3：plan_version max+1 单调递增。"""
+
+    def _plan_rows(self, uid):
+        with session_scope() as s:
+            return s.execute(
+                select(WorkoutPlan).where(
+                    WorkoutPlan.user_id == uid)).scalars().all()
+
+    def test_plan_version_increments_monotonically(self):
+        uid = self.make_user()
+        repo.create_plan(uid, {"week": 1})
+        repo.create_plan(uid, {"week": 5})
+        repo.create_plan(uid, {"week": 9})
+        rows = self._plan_rows(uid)
+        self.assertEqual(sorted(r.plan_version for r in rows), [1, 2, 3])
+        active = [r for r in rows if r.status == "active"]
+        self.assertEqual(len(active), 1)
+        self.assertEqual(active[0].plan_json, {"week": 9})
+
+    def test_create_plan_missing_user_domain_error(self):
+        with self.assertRaises(DomainError):
+            repo.create_plan(99999, {"week": 1})
+
+
+class TestWorkoutLogIdempotency(RepositoryTestBase):
+    """B1-11：按 (user_id, idempotency_key) 幂等，不按 session_date 更新。"""
+
+    def _logs(self, uid):
+        with session_scope() as s:
+            return s.execute(
+                select(WorkoutLog).where(
+                    WorkoutLog.user_id == uid)).scalars().all()
+
+    def test_same_key_twice_single_row_updated(self):
+        uid = self.make_user()
+        d = date(2026, 11, 12)
+        repo.add_workout_log(uid, d, "深蹲", sets=[{"reps": 5}],
+                             idempotency_key="k1")
+        log_id = repo.add_workout_log(uid, d, "深蹲", sets=[{"reps": 8}],
+                                      rpe=8.0, idempotency_key="k1")
+        rows = self._logs(uid)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].id, log_id)
+        self.assertEqual(rows[0].sets_json, [{"reps": 8}])
+        self.assertEqual(rows[0].rpe, 8.0)
+
+    def test_same_date_different_keys_multiple_rows(self):
+        uid = self.make_user()
+        d = date(2026, 11, 12)
+        repo.add_workout_log(uid, d, "深蹲", sets=[], idempotency_key="a")
+        repo.add_workout_log(uid, d, "卧推", sets=[], idempotency_key="b")
+        self.assertEqual(len(self._logs(uid)), 2)  # 同日不同 key 不合并
+
+    def test_key_none_plain_insert(self):
+        uid = self.make_user()
+        d = date(2026, 11, 12)
+        repo.add_workout_log(uid, d, "深蹲", sets=[])
+        repo.add_workout_log(uid, d, "深蹲", sets=[])  # key=None 原样插入
+        self.assertEqual(len(self._logs(uid)), 2)
+
+    def test_same_key_different_users_independent(self):
+        u1, u2 = self.make_user("alice"), self.make_user("bob")
+        d = date(2026, 11, 12)
+        repo.add_workout_log(u1, d, "深蹲", sets=[], idempotency_key="shared")
+        repo.add_workout_log(u2, d, "深蹲", sets=[], idempotency_key="shared")
+        self.assertEqual(len(self._logs(u1)), 1)
+        self.assertEqual(len(self._logs(u2)), 1)
+
+    def test_retry_updates_payload_not_date_keyed(self):
+        """重试不按 session_date 匹配（V2）：换日期同 key 仍命中原行。"""
+        uid = self.make_user()
+        repo.add_workout_log(uid, date(2026, 11, 12), "深蹲",
+                             sets=[{"reps": 5}], idempotency_key="k1")
+        repo.add_workout_log(uid, date(2026, 11, 13), "深蹲",
+                             sets=[{"reps": 6}], idempotency_key="k1")
+        rows = self._logs(uid)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].session_date, date(2026, 11, 13))  # 整单替换
+
+    def test_plan_ownership_enforced_on_keyed_update(self):
+        """B1-2：幂等更新路径同样校验 plan 归属。"""
+        owner, other = self.make_user("alice"), self.make_user("bob")
+        foreign_plan = repo.create_plan(other, {"week": 1})
+        repo.add_workout_log(owner, date(2026, 11, 12), "深蹲", sets=[],
+                             idempotency_key="k1")
+        with self.assertRaises(PermissionDeniedError):
+            repo.add_workout_log(owner, date(2026, 11, 12), "深蹲", sets=[],
+                                 plan_id=foreign_plan, idempotency_key="k1")
 
 
 if __name__ == "__main__":

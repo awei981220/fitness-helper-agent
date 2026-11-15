@@ -1,4 +1,4 @@
-"""1A-PG：PostgreSQL 跨引擎与并发用例（整改方案 §9.1，B1-4/B1-9）。
+"""1A-PG / 1B-PG：PostgreSQL 跨引擎、迁移与并发用例（整改方案 §9.1）。
 
 覆盖：
 1. B1-9 Postgres 迁移：空 schema upgrade head 建齐 9 表、alembic check 无漂移、
@@ -8,7 +8,11 @@
 3. B1-1 Postgres 真并行首写：多连接同时"无行→插入"撞唯一约束 → 重试 UPDATE
    收敛为一行，且断言重试真实发生（R-1A-17：预热池 + Barrier 起跑）；
 4. 多进程并发（§3 B1-9.5）：ProcessPoolExecutor + 模块级 worker，每进程独立
-   engine，覆盖首写与作废两个面（R-1A-18）。
+   engine，覆盖首写与作废两个面（R-1A-18）；
+5. 1B/B1-3：脏数据旧库迁移清理（双 current/active + 乱 plan_version）、
+   save_profile 乐观锁竞争（恰好一胜 / 行锁串行单调）、create_plan 唯一
+   active 竞争（撞部分唯一索引恰好一胜 / 行锁串行单调）；
+6. 1B/B1-11：同幂等键多线程/多进程并发写收敛为一行（新事务重查再更新）。
 
 运行前提：环境变量 TEST_POSTGRES_URL 存在（见 tests/docker-compose.postgres.yml），
 否则全部 skip 并明确标记"1A-PG pending（不得算绿）"；置 TEST_POSTGRES_REQUIRED=1
@@ -18,9 +22,10 @@
     set TEST_POSTGRES_URL=postgresql+psycopg://postgres:postgres@localhost:5432/fitness_test
     .venv/Scripts/python.exe -m unittest tests.test_postgres -v
 
-注意（R-1A-24）：多进程用例（TestPgMultiprocessRace）依赖 multiprocessing 命名管道，
-受限沙箱（只读/workspace-write）下会报 PermissionError [WinError 5]；
-审查会话需全权限运行才能得到本文件全绿（其余 6 条不受限）。
+注意（R-1A-24）：多进程用例（TestPgMultiprocessRace / TestPgMultiprocessRace1B）
+依赖 multiprocessing 命名管道，受限沙箱（只读/workspace-write）下会报
+PermissionError [WinError 5]；审查会话需全权限运行才能得到本文件全绿
+（其余用例不受限）。
 """
 
 import os
@@ -114,6 +119,28 @@ def _mp_supersede(args):
         return (os.getpid(), None)
     except Exception as e:  # noqa: BLE001
         return (os.getpid(), f"{type(e).__name__}: {e}")
+
+
+def _mp_create_plan(args):
+    """worker（1B/B1-3）：并发 create_plan。返回 (pid, 新计划 id 或 None, 错误)。"""
+    i, uid = args
+    try:
+        new_id = repo.create_plan(uid, {"week": i}, factory=_worker_factory)
+        return (os.getpid(), new_id, None)
+    except Exception as e:  # noqa: BLE001 —— 跨进程回传错误描述
+        return (os.getpid(), None, f"{type(e).__name__}: {e}")
+
+
+def _mp_add_log_key(args):
+    """worker（1B/B1-11）：同幂等键并发写日志。返回 (pid, log_id 或 None, 错误)。"""
+    i, uid, key = args
+    try:
+        lid = repo.add_workout_log(
+            uid, date(2026, 11, 12), "深蹲", sets=[{"reps": 5 + i}],
+            note=f"mp-{i}", idempotency_key=key, factory=_worker_factory)
+        return (os.getpid(), lid, None)
+    except Exception as e:  # noqa: BLE001
+        return (os.getpid(), None, f"{type(e).__name__}: {e}")
 
 
 @unittest.skipUnless(PG_AVAILABLE or REQUIRED, PG_SKIP_REASON)
@@ -407,6 +434,332 @@ class TestPgMultiprocessRace(PostgresTestBase):
         full = repo.list_memory_entries(uid, include_superseded=True,
                                         factory=self.factory)
         self.assertEqual(len(full), 2)    # 留痕完整、无回滚孤儿
+
+
+class TestPg1BMigration(PostgresTestBase):
+    """1B/B1-3：Postgres 脏数据旧库迁移（双 current/active + 乱 plan_version）。
+
+    与 SQLite 侧 tests/test_migrations.py::Test1BDataCleanup 成对，
+    重点验证方言分支（布尔谓词 IS TRUE / = 1）与部分唯一索引在 PG 生效。
+    """
+
+    def _alembic_cfg(self):
+        from alembic.config import Config
+        ini = os.path.join(os.path.dirname(__file__), "..",
+                           "storage", "migrations", "alembic.ini")
+        cfg = Config(os.path.abspath(ini))
+        cfg.set_main_option("script_location",
+                            os.path.dirname(os.path.abspath(ini)))
+        return cfg
+
+    def _run_with_db_url(self, action):
+        old = os.environ.get("DATABASE_URL")
+        os.environ["DATABASE_URL"] = TEST_POSTGRES_URL
+        try:
+            action()
+        finally:
+            if old is None:
+                os.environ.pop("DATABASE_URL", None)
+            else:
+                os.environ["DATABASE_URL"] = old
+
+    def _seed_dirty(self):
+        """baseline 建旧结构 + 脏数据（psycopg 裸连，不经 SQLAlchemy）。"""
+        from alembic import command
+        command.upgrade(self._alembic_cfg(), "4d821b2af0c9")
+        with psycopg.connect(PSYCOPG_URL, autocommit=True) as c:
+            c.execute("INSERT INTO users (id, username, password_hash,"
+                      " created_at) VALUES (1, 'u1', 'h',"
+                      " '2026-11-12 00:00:00'), (2, 'u2', 'h',"
+                      " '2026-11-12 00:00:00')")
+            for i, sv in [(1, 5), (2, 2), (3, 9)]:
+                c.execute("INSERT INTO user_profiles (user_id, profile_json,"
+                          " schema_version, is_current, created_at)"
+                          " VALUES (1, %s, %s, TRUE, '2026-11-12 00:00:00')",
+                          (f'{{"v":{i}}}', sv))
+            c.execute("INSERT INTO user_profiles (user_id, profile_json,"
+                      " schema_version, is_current, created_at)"
+                      " VALUES (2, '{}', 1, TRUE, '2026-11-12 00:00:00')")
+            c.execute("INSERT INTO workout_plans (user_id, plan_json,"
+                      " plan_version, status, created_at) VALUES"
+                      " (1, '{}', 7, 'active', '2026-11-12 00:00:00'),"
+                      " (1, '{}', 3, 'archived', '2026-11-12 00:00:00'),"
+                      " (1, '{}', 5, 'active', '2026-11-12 00:00:00'),"
+                      " (2, '{}', 4, 'archived', '2026-11-12 00:00:00')")
+
+    def test_dirty_db_dedup_renumber_and_partial_unique(self):
+        self._seed_dirty()
+        from alembic import command
+        self._run_with_db_url(lambda: command.upgrade(self._alembic_cfg(),
+                                                      "head"))
+        with psycopg.connect(PSYCOPG_URL) as c:
+            profs = c.execute("SELECT id, user_id, schema_version, is_current"
+                              " FROM user_profiles ORDER BY id").fetchall()
+            plans = c.execute("SELECT id, user_id, plan_version, status"
+                              " FROM workout_plans ORDER BY id").fetchall()
+            # 部分唯一索引真实生效
+            with self.assertRaises(psycopg.errors.UniqueViolation):
+                c.execute("INSERT INTO user_profiles (user_id, profile_json,"
+                          " schema_version, is_current, created_at)"
+                          " VALUES (2, '{}', 2, TRUE, '2026-11-12 00:00:00')")
+                c.commit()
+            c.rollback()
+            with self.assertRaises(psycopg.errors.UniqueViolation):
+                c.execute("INSERT INTO workout_plans (user_id, plan_json,"
+                          " plan_version, status, created_at)"
+                          " VALUES (1, '{}', 1, 'active',"
+                          " '2026-11-12 00:00:00')")
+                c.commit()
+            c.rollback()
+        currents_u1 = [p for p in profs if p[1] == 1 and p[3]]
+        self.assertEqual(len(currents_u1), 1)
+        self.assertEqual((currents_u1[0][0], currents_u1[0][2]), (3, 9),
+                         "id 最大者保留 current，schema_version 不动")
+        active_u1 = [p for p in plans if p[1] == 1 and p[3] == "active"]
+        self.assertEqual(active_u1, [(3, 1, 3, "active")],
+                         "id 最大者保留 active，plan_version 重排 1..N")
+        self.assertEqual([p[2] for p in plans if p[1] == 1], [1, 2, 3])
+        self.assertEqual([p[2] for p in plans if p[1] == 2], [1])
+
+    def test_1b_downgrade_restores_shape(self):
+        from alembic import command
+        def action():
+            command.upgrade(self._alembic_cfg(), "head")
+            command.downgrade(self._alembic_cfg(), "-1")
+        self._run_with_db_url(action)
+        from sqlalchemy import create_engine, inspect
+        engine = create_engine(TEST_POSTGRES_URL)
+        insp = inspect(engine)
+        cols = [c["name"] for c in insp.get_columns("workout_logs")]
+        self.assertNotIn("idempotency_key", cols)
+        names = {i["name"] for t in
+                 ("user_profiles", "workout_plans", "workout_logs", "messages")
+                 for i in insp.get_indexes(t)}
+        self.assertIn("ix_workout_logs_user_id", names)
+        self.assertIn("ix_messages_session_id", names)
+        self.assertFalse(any(n.startswith("uq_") for n in names))
+        engine.dispose()
+
+
+class TestPgSaveProfileRace(PostgresTestBase):
+    """1B/B1-3：Postgres 行锁下并发 save_profile 收敛。"""
+
+    THREADS = 4
+
+    def test_expected_version_conflict_single_winner(self):
+        """四线程持同一 expected_version 竞争：恰好一个胜出，败者 ConflictError。"""
+        uid = self.make_user()
+        repo.save_profile(uid, {"v": 1})  # schema_version=1
+
+        results = [None] * self.THREADS
+        barrier = threading.Barrier(self.THREADS)
+
+        def attempt(i):
+            try:
+                barrier.wait(timeout=10)
+                repo.save_profile(uid, {"v": 2 + i}, expected_version=1,
+                                  factory=self.factory)
+                results[i] = ("ok", None)
+            except Exception as e:  # noqa: BLE001
+                results[i] = ("err", e)
+
+        threads = [threading.Thread(target=attempt, args=(i,))
+                   for i in range(self.THREADS)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        winners = [i for i, r in enumerate(results) if r[0] == "ok"]
+        errors = [r[1] for r in results if r[0] == "err"]
+        self.assertEqual(len(winners), 1, "乐观锁竞争必须恰好一个胜出")
+        self.assertEqual(len(errors), self.THREADS - 1)
+        for e in errors:
+            self.assertIsInstance(e, ConflictError, f"败者必须收 ConflictError: {e!r}")
+        # 无双 current：最终 current 为胜者版本 2
+        profile = repo.get_current_profile(uid, factory=self.factory)
+        self.assertEqual(profile, {"v": 2 + winners[0]})
+        history = repo.list_profile_history(uid, factory=self.factory)
+        self.assertEqual(len([h for h in history if h["is_current"]]), 1)
+        self.assertEqual(sorted(h["version"] for h in history), [1, 2])
+
+    def test_concurrent_save_profile_serializes_monotonic(self):
+        """无乐观锁参数：行锁串行化，全部成功，schema_version 单调。"""
+        uid = self.make_user()
+        repo.save_profile(uid, {"v": 0}, factory=self.factory)
+        self.run_threads(lambda i: repo.save_profile(uid, {"v": i + 1},
+                                                     factory=self.factory))
+        history = repo.list_profile_history(uid, factory=self.factory)
+        self.assertEqual(len(history), self.THREADS + 1)
+        self.assertEqual(sorted(h["version"] for h in history),
+                         list(range(1, self.THREADS + 2)),
+                         "schema_version 必须单调不重不漏")
+        self.assertEqual(len([h for h in history if h["is_current"]]), 1)
+
+
+class TestPgCreatePlanRace(PostgresTestBase):
+    """1B/B1-3：Postgres 行锁 + 部分唯一索引下并发 create_plan 收敛。"""
+
+    THREADS = 4
+
+    def test_no_initial_plan_single_winner(self):
+        """无存量 active：并发插入撞部分唯一索引，恰好一个胜出。"""
+        uid = self.make_user()
+
+        results = [None] * self.THREADS
+        barrier = threading.Barrier(self.THREADS)
+
+        def attempt(i):
+            try:
+                barrier.wait(timeout=10)
+                repo.create_plan(uid, {"week": i}, factory=self.factory)
+                results[i] = ("ok", None)
+            except Exception as e:  # noqa: BLE001
+                results[i] = ("err", e)
+
+        threads = [threading.Thread(target=attempt, args=(i,))
+                   for i in range(self.THREADS)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        winners = [i for i, r in enumerate(results) if r[0] == "ok"]
+        errors = [r[1] for r in results if r[0] == "err"]
+        self.assertEqual(len(winners), 1, "唯一 active 竞争必须恰好一个胜出")
+        for e in errors:
+            self.assertIsInstance(e, ConflictError, f"败者必须收 ConflictError: {e!r}")
+        self.assertEqual(repo.get_active_plan(uid, factory=self.factory),
+                         {"week": winners[0]})
+        self.assertEqual(len(self._plan_versions(uid)), 1)
+
+    def test_with_initial_plan_serializes_monotonic(self):
+        """有存量 active：行锁串行化，全部成功且版本单调。"""
+        uid = self.make_user()
+        repo.create_plan(uid, {"week": 0}, factory=self.factory)
+        self.run_threads(lambda i: repo.create_plan(uid, {"week": i + 1},
+                                                    factory=self.factory))
+        versions = self._plan_versions(uid)
+        self.assertEqual(sorted(versions), list(range(1, self.THREADS + 2)),
+                         "plan_version 必须单调不重不漏")
+        self.assertEqual(len(versions), self.THREADS + 1)
+
+    def _plan_versions(self, uid):
+        from sqlalchemy import select as _select
+        from storage.models import WorkoutPlan as _Plan
+        with self.factory.sessionmaker() as s:
+            rows = s.execute(_select(_Plan).where(
+                _Plan.user_id == uid)).scalars().all()
+            return sorted((r.plan_version, r.status) for r in rows)
+
+
+class TestPgWorkoutLogIdempotencyRace(PostgresTestBase):
+    """1B/B1-11：Postgres 下同幂等键并发写收敛为一行（新事务重查再更新）。"""
+
+    THREADS = 4
+
+    def test_concurrent_same_key_converges_to_one_row(self):
+        uid = self.make_user()
+        d = date(2026, 11, 12)
+        self.run_threads(lambda i: repo.add_workout_log(
+            uid, d, "深蹲", sets=[{"reps": 5 + i}], note=f"write-{i}",
+            idempotency_key="race-key", factory=self.factory))
+        rows = self._logs(uid)
+        self.assertEqual(len(rows), 1, "并发同 key 必须收敛为一行")
+        self.assertIn(rows[0].note, {f"write-{i}" for i in range(self.THREADS)},
+                      "行内容必须来自某次合法写入")
+        self.assertEqual(rows[0].idempotency_key, "race-key")
+
+    def _logs(self, uid):
+        from sqlalchemy import select as _select
+        from storage.models import WorkoutLog as _Log
+        with self.factory.sessionmaker() as s:
+            return s.execute(_select(_Log).where(
+                _Log.user_id == uid)).scalars().all()
+
+
+class TestPgMultiprocessRace1B(PostgresTestBase):
+    """1B（§3 B1-9.5 模式）：多进程 + 每进程独立 engine 的真实竞争。
+
+    与 1A 用例同样依赖命名管道，受限沙箱下 WinError 5（R-1A-24）。
+    """
+
+    THREADS = 4
+
+    def test_mp_create_plan_serializes_monotonic(self):
+        """父进程持锁竞争（确定性）：未提交 active 行阻塞子进程归档，
+        提交后子进程串行成功——恰好一个 active、版本 2..5 单调。"""
+        from concurrent.futures import ProcessPoolExecutor
+        from sqlalchemy import select as _select
+        from storage.models import WorkoutPlan as _Plan
+        uid = self.make_user()
+        repo.create_plan(uid, {"week": 0}, factory=self.factory)  # v1
+        blocker = self.factory.sessionmaker()
+        # 持有未提交的 active 行行锁：子进程归档 UPDATE 全部阻塞（确定性竞争）
+        blocker.execute(_select(_Plan).where(
+            _Plan.user_id == uid, _Plan.status == "active").with_for_update())
+        blocker.flush()
+        try:
+            with ProcessPoolExecutor(max_workers=self.THREADS,
+                                     initializer=_mp_init,
+                                     initargs=(TEST_POSTGRES_URL,)) as ex:
+                futures = [ex.submit(_mp_create_plan, (i, uid))
+                           for i in range(self.THREADS)]
+                time.sleep(2.5)  # 等子进程全部撞上持锁行
+                blocker.commit()
+                results = [f.result() for f in futures]
+        finally:
+            blocker.close()
+        pids = {r[0] for r in results}
+        errors = [r[2] for r in results if r[2]]
+        self.assertGreaterEqual(len(pids), 2,  # R-1A-25：进程多样性防退化
+                                f"多进程用例必须真实多进程: {results}")
+        self.assertEqual(errors, [], f"多进程建计划必须全部成功: {results}")
+        with self.factory.sessionmaker() as s:
+            rows = s.execute(_select(_Plan).where(
+                _Plan.user_id == uid)).scalars().all()
+        actives = [r for r in rows if r.status == "active"]
+        self.assertEqual(len(actives), 1, "多进程建计划必须收敛唯一 active")
+        self.assertEqual(sorted(r.plan_version for r in rows),
+                         [1, 2, 3, 4, 5], "plan_version 必须单调不重不漏")
+
+    def test_mp_workout_log_same_key_converges(self):
+        """父进程持锁竞争：子进程同 key 首写全部撞唯一索引后在新事务
+        重查再更新——全部成功且收敛为一行（B 组决策 5 多进程路径）。"""
+        from concurrent.futures import ProcessPoolExecutor
+        from sqlalchemy import select as _select, func as _func
+        from storage.models import WorkoutLog as _Log
+        uid = self.make_user()
+        blocker = self.factory.sessionmaker()
+        blocker.add(_Log(user_id=uid, session_date=date(2026, 11, 12),
+                         exercise_name="占位", sets_json=[],
+                         idempotency_key="mp-key"))
+        blocker.flush()
+        try:
+            with ProcessPoolExecutor(max_workers=self.THREADS,
+                                     initializer=_mp_init,
+                                     initargs=(TEST_POSTGRES_URL,)) as ex:
+                futures = [ex.submit(_mp_add_log_key, (i, uid, "mp-key"))
+                           for i in range(self.THREADS)]
+                time.sleep(2.5)  # 等子进程全部撞上未提交行
+                blocker.commit()
+                results = [f.result() for f in futures]
+        finally:
+            blocker.close()
+        pids = {r[0] for r in results}
+        errors = [r[2] for r in results if r[2]]
+        self.assertGreaterEqual(len(pids), 2,
+                                f"多进程用例必须真实多进程: {results}")
+        self.assertEqual(errors, [], f"多进程同 key 必须全部成功: {results}")
+        with self.factory.sessionmaker() as s:
+            n = s.execute(_select(_func.count()).select_from(_Log).where(
+                _Log.user_id == uid, _Log.idempotency_key == "mp-key")
+            ).scalar()
+            note = s.execute(_select(_Log.note).where(
+                _Log.user_id == uid, _Log.idempotency_key == "mp-key")
+            ).scalar()
+        self.assertEqual(n, 1, "多进程同 key 必须收敛为一行")
+        self.assertIn(note, {f"mp-{i}" for i in range(self.THREADS)})
 
 
 if __name__ == "__main__":
