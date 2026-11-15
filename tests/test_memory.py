@@ -20,7 +20,7 @@ from memory.manager import (
 )
 from storage import repository as repo
 from storage.engine import init_db
-from storage.errors import ConflictError, NotFoundError
+from storage.errors import ConflictError, DomainError, NotFoundError
 from _support import reset_engine
 
 
@@ -240,6 +240,27 @@ class TestUserSnapshot(MemoryTestBase):
             mono.return_value = 1000.0 + SNAPSHOT_TTL_SECONDS + 1  # 已过期
             snap2 = self.mgr.get_user_snapshot(uid)
         self.assertIsNot(snap1, snap2)
+
+    # ---- 1C 评审修复批（R-1C-02/03）----
+
+    def test_snapshot_cache_ttl_refreshes_external_writes(self):
+        """R-1C-02：外部写（save_profile 不经本模块）靠 TTL 兜底收敛——
+        TTL 内命中旧快照（profile=None），过期后重算须反映外部写。"""
+        uid = self.make_user()
+        with mock.patch("memory.manager.time.monotonic") as mono:
+            mono.return_value = 1000.0
+            self.assertIsNone(self.mgr.get_user_snapshot(uid).profile)
+            repo.save_profile(uid, {"v": 1})  # 外部写，不主动失效缓存
+            mono.return_value = 1000.0 + SNAPSHOT_TTL_SECONDS + 1
+            snap = self.mgr.get_user_snapshot(uid)
+        self.assertEqual(snap.profile, {"v": 1})  # 过期后内容收敛
+
+    def test_snapshot_weight_days_zero_raises(self):
+        """R-1C-03：weight_days 须为正整数，0 经 repository limit 校验
+        抛 DomainError（旧实现 days=0 返回全部的行为不再保留，响亮失败）。"""
+        uid = self.make_user()
+        with self.assertRaises(DomainError):
+            self.mgr.get_user_snapshot(uid, weight_days=0)
 
 
 if __name__ == "__main__":
