@@ -50,8 +50,10 @@ def _ensure_sqlite_parent_dir(url: str) -> None:
     """文件型 SQLite 自动创建数据目录（B1-6）；`:memory:` 与 Postgres 跳过。
 
     SQLite URI 模式（R-1C-04）：`sqlite:///file:xxx?...&uri=true` 不受本工厂
-    支持——EngineFactory 不向 pysqlite 传 `uri=True`，URI 不会生效为内存库，
-    `file:xxx` 按普通文件名处理（建目录行为与引擎实际写文件一致）。
+    支持。SQLAlchemy 方言层对带 uri=true 的 URL 确会传 uri=True（URI 有效），
+    但 EngineFactory 为文件库配置的 pool_size/max_overflow 与方言为 memory
+    URI 选择的 SingletonThreadPool 冲突，实测 create_engine 抛 TypeError
+    （无效参数 max_overflow）；相对路径时本函数是 no-op（dirname 为当前目录）。
     """
     parsed = make_url(url)
     if parsed.get_backend_name() != "sqlite":
