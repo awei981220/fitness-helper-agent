@@ -278,14 +278,34 @@ def upsert_body_record(user_id: int, record_date: date,
             factory=factory)
 
 
-def list_body_records(user_id: int, days: int | None = None,
+def list_body_records(user_id: int, order: str | None = None,
+                      limit: int | None = None, *, days: int | None = None,
                       factory: EngineFactory | None = None) -> list[dict]:
+    """按日期读取体重趋势（B1-6：`order`/`limit` 语义化）。
+
+    - `order`："asc"（默认，旧的无参行为）或 "desc"；非法值抛 DomainError；
+    - `limit`：最多返回条数，须为正整数；
+    - `days`：**废弃别名，保留一个版本**。等价旧行为：`days=N` = `limit=N`
+      且倒序（未显式传 `order` 时）；若显式传 `order` 则以 `order` 为准。
+      新代码请改用 `order`/`limit`。
+    """
+    if order is None:
+        order = "desc" if days is not None else "asc"
+    if order not in ("asc", "desc"):
+        raise DomainError(f"order 必须是 'asc' 或 'desc'，实际: {order!r}")
+    if days is not None and limit is None:
+        limit = days
+    if limit is not None and (
+            isinstance(limit, bool) or not isinstance(limit, int)
+            or limit < 1):
+        raise DomainError(f"limit 必须是正整数，实际: {limit!r}")
     with session_scope(factory=factory) as s:
         q = select(BodyRecord).where(BodyRecord.user_id == user_id)
-        if days:
-            q = q.order_by(BodyRecord.record_date.desc()).limit(days)
-        else:
-            q = q.order_by(BodyRecord.record_date)
+        direction = (BodyRecord.record_date.asc() if order == "asc"
+                     else BodyRecord.record_date.desc())
+        q = q.order_by(direction)
+        if limit is not None:
+            q = q.limit(limit)
         rows = s.execute(q).scalars().all()
         return [{"date": r.record_date, "weight_kg": r.weight_kg,
                  "body_fat_pct": r.body_fat_pct, "waist_cm": r.waist_cm}

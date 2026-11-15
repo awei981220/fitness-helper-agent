@@ -29,9 +29,33 @@ DEFAULT_SQLITE_URL = "sqlite:///./data/fitness.db"
 
 
 def get_database_url() -> str:
-    """读取 DATABASE_URL；未配置时回退到开发默认（./data/fitness.db）。"""
+    """读取 DATABASE_URL；未配置时回退到开发默认（./data/fitness.db）。
+
+    B1-6：`APP_ENV=production` 且无 DATABASE_URL → 启动即抛错并列出缺失项，
+    禁止生产环境静默落到开发默认库。
+    """
     load_dotenv()
-    return os.getenv("DATABASE_URL", DEFAULT_SQLITE_URL)
+    url = os.getenv("DATABASE_URL")
+    if url:
+        return url
+    if os.getenv("APP_ENV", "").strip().lower() == "production":
+        raise RuntimeError(
+            "生产环境启动失败，缺少必需配置：DATABASE_URL"
+            "（PostgreSQL 连接串，如 postgresql+psycopg://user:pass@host/db）；"
+            "请配置环境变量或 .env 后重试")
+    return DEFAULT_SQLITE_URL
+
+
+def _ensure_sqlite_parent_dir(url: str) -> None:
+    """文件型 SQLite 自动创建数据目录（B1-6）；`:memory:` 与 Postgres 跳过。"""
+    parsed = make_url(url)
+    if parsed.get_backend_name() != "sqlite":
+        return
+    if parsed.database is None or parsed.database == ":memory:":
+        return
+    directory = os.path.dirname(os.path.abspath(parsed.database))
+    if directory:  # 纯文件名（cwd 内）无需建目录
+        os.makedirs(directory, exist_ok=True)
 
 
 def _apply_sqlite_pragmas(engine: Engine) -> None:
@@ -120,7 +144,12 @@ def get_engine(url: str | None = None) -> Engine:
 
 
 def init_db(url: str | None = None) -> Engine:
-    """建表（MVP 用 create_all；Alembic 基线建立后逐步退出）。"""
+    """建表（MVP 用 create_all；Alembic 基线建立后逐步退出）。
+
+    B1-6：文件型 SQLite 先自动创建数据目录（fresh clone 即可直接启动）。
+    """
+    url = url or get_database_url()
+    _ensure_sqlite_parent_dir(url)
     engine = get_engine(url)
     Base.metadata.create_all(engine)
     return engine
