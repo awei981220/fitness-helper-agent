@@ -453,12 +453,14 @@ def add_workout_log(user_id: int, session_date: date, exercise_name: str,
                     rpe: float | None = None,
                     duration_min: int | None = None,
                     note: str | None = None,
-                    idempotency_key: str | None = None,
-                    factory: EngineFactory | None = None) -> int:
+                    factory: EngineFactory | None = None, *,
+                    idempotency_key: str | None = None) -> int:
     """写训练日志；plan_id 非空时同事务校验归属（B1-2）。
 
     idempotency_key 非空时按 (user_id, key) 幂等（B1-11，详见
     upsert_workout_log_by_key）；key=None 走普通 insert。
+    factory 保持位置参数兼容（R-1B-05：旧调用可按位置传 factory），
+    idempotency_key 为 keyword-only。
     """
     return upsert_workout_log_by_key(
         user_id, idempotency_key, session_date, exercise_name, sets,
