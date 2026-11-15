@@ -47,7 +47,12 @@ def get_database_url() -> str:
 
 
 def _ensure_sqlite_parent_dir(url: str) -> None:
-    """文件型 SQLite 自动创建数据目录（B1-6）；`:memory:` 与 Postgres 跳过。"""
+    """文件型 SQLite 自动创建数据目录（B1-6）；`:memory:` 与 Postgres 跳过。
+
+    SQLite URI 模式（R-1C-04）：`sqlite:///file:xxx?...&uri=true` 不受本工厂
+    支持——EngineFactory 不向 pysqlite 传 `uri=True`，URI 不会生效为内存库，
+    `file:xxx` 按普通文件名处理（建目录行为与引擎实际写文件一致）。
+    """
     parsed = make_url(url)
     if parsed.get_backend_name() != "sqlite":
         return

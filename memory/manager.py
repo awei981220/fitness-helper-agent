@@ -129,6 +129,9 @@ class MemoryManager:
         """取画像快照。缓存 key 为 (user_id, weight_days)，不同天数互不串。
 
         LRU：命中/写入均 move_to_end，超 SNAPSHOT_CACHE_MAX_ENTRIES 淘汰最久未用。
+
+        weight_days 须为正整数（R-1C-03）：0/负数经 repository 的 limit
+        校验抛 DomainError（响亮失败）。旧实现 days=0 返回全部的行为不再保留。
         """
         now = time.monotonic()
         key = (user_id, weight_days)

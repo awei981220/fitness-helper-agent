@@ -288,6 +288,11 @@ def list_body_records(user_id: int, order: str | None = None,
     - `days`：**废弃别名，保留一个版本**。等价旧行为：`days=N` = `limit=N`
       且倒序（未显式传 `order` 时）；若显式传 `order` 则以 `order` 为准。
       新代码请改用 `order`/`limit`。
+
+    兼容性说明（R-1C-01）：旧签名 `days` 是第 2 个位置参数，本签名的第 2
+    位置参数是 `order`——旧位置调用 `list_body_records(uid, 7)` 会 bind 到
+    `order` 并抛 DomainError（响亮失败，不静默误绑定）。迁移方式：改关键字
+    `days=7`（临时）或直接迁到 `order=`/`limit=`（推荐）。
     """
     if order is None:
         order = "desc" if days is not None else "asc"
