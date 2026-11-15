@@ -4,7 +4,17 @@ memory/manager.py —— 记忆管理器（四层记忆的统一入口）
 职责（对应设计文档 §6.2 接口设计）：
 - 短期：get_context / append_message（经 storage 会话表，归属校验在 storage 层）；
 - 长期：recall（关键词检索）/ remember / supersede（作废留痕）；
-- 画像：get_user_snapshot（带 TTL 缓存，本模块写操作主动失效）。
+- 画像：get_user_snapshot（TTL 缓存 + LRU 上限，见 B1-5）。
+
+快照缓存语义（B1-5，决策 D1 = B + 保留 remember 失效）：
+- key 为 (user_id, weight_days)，不同天数互不串数据；OrderedDict LRU 上限
+  SNAPSHOT_CACHE_MAX_ENTRIES（256），超限淘汰最久未用；
+- 本模块写操作主动失效：`remember`/`supersede` 影响 active_memories
+  （在快照内），`append_message` 只写 messages（不在快照内），不再失效缓存；
+- 外部三类写（save_profile/upsert_body_record/create_plan，不经本模块）
+  靠 TTL（SNAPSHOT_TTL_SECONDS = 5s）兜底收敛；
+- 跨进程说明：缓存是进程内对象，多 worker（多 FastAPI 进程）各自持有副本，
+  TTL 是外部写的唯一收敛机制，主动失效只在单进程内生效。
 
 检索策略（MVP）：分词命中计数排序；阶段 2 后评估升级为向量检索（只改本文件）。
 """
@@ -13,12 +23,14 @@ from __future__ import annotations
 
 import re
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 
 from storage import repository as repo
 from memory.snapshot import UserSnapshot
 
-SNAPSHOT_TTL_SECONDS = 30
+SNAPSHOT_TTL_SECONDS = 5
+SNAPSHOT_CACHE_MAX_ENTRIES = 256
 
 
 @dataclass
@@ -58,7 +70,8 @@ class MemoryManager:
     """记忆分层入口。所有方法强制 user_id（延续隔离约定）。"""
 
     def __init__(self) -> None:
-        self._snapshot_cache: dict[tuple[int, str], tuple[float, UserSnapshot]] = {}
+        self._snapshot_cache: OrderedDict[tuple[int, int],
+                                          tuple[float, UserSnapshot]] = OrderedDict()
 
     # ------------------------------------------------------------------
     # 短期记忆
@@ -69,9 +82,7 @@ class MemoryManager:
 
     def append_message(self, user_id: int, session_id: int,
                        role: str, content: str) -> int:
-        entry_id = repo.append_message(session_id, user_id, role, content)
-        self.invalidate_snapshot(user_id)
-        return entry_id
+        return repo.append_message(session_id, user_id, role, content)
 
     def get_context(self, user_id: int, session_id: int) -> list[dict]:
         """返回会话消息序列。
@@ -115,19 +126,34 @@ class MemoryManager:
 
     def get_user_snapshot(self, user_id: int,
                           weight_days: int = 7) -> UserSnapshot:
+        """取画像快照。缓存 key 为 (user_id, weight_days)，不同天数互不串。
+
+        LRU：命中/写入均 move_to_end，超 SNAPSHOT_CACHE_MAX_ENTRIES 淘汰最久未用。
+        """
         now = time.monotonic()
-        cached = self._snapshot_cache.get((user_id, "snapshot"))
+        key = (user_id, weight_days)
+        cached = self._snapshot_cache.get(key)
         if cached and now - cached[0] < SNAPSHOT_TTL_SECONDS:
+            self._snapshot_cache.move_to_end(key)
             return cached[1]
 
         snapshot = UserSnapshot(
             profile=repo.get_current_profile(user_id),
-            recent_weight_trend=repo.list_body_records(user_id, days=weight_days),
+            recent_weight_trend=repo.list_body_records(user_id, order="asc",
+                                                       limit=weight_days),
             active_memories=repo.list_memory_entries(user_id),
             active_plan=repo.get_active_plan(user_id),
         )
-        self._snapshot_cache[(user_id, "snapshot")] = (now, snapshot)
+        self._snapshot_cache[key] = (now, snapshot)
+        self._snapshot_cache.move_to_end(key)
+        while len(self._snapshot_cache) > SNAPSHOT_CACHE_MAX_ENTRIES:
+            self._snapshot_cache.popitem(last=False)
         return snapshot
 
-    def invalidate_snapshot(self, user_id: int) -> None:
-        self._snapshot_cache.pop((user_id, "snapshot"), None)
+    def invalidate_user(self, user_id: int) -> None:
+        """删除该用户全部 weight_days 变体的快照。"""
+        for key in [k for k in self._snapshot_cache if k[0] == user_id]:
+            self._snapshot_cache.pop(key, None)
+
+    # 兼容别名：旧名按"单个快照"失效，语义已扩展为按用户全部失效。
+    invalidate_snapshot = invalidate_user
