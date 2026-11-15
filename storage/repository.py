@@ -170,10 +170,22 @@ def save_profile(user_id: int, profile: dict, schema_version: int | None = None,
                     raise ConflictError(
                         f"档案版本冲突：期望 schema_version={expected_version}，"
                         f"实际={current_version}")
+            # 条件 UPDATE 翻转（非 ORM 属性赋值）：PG READ COMMITTED 下
+            # FOR UPDATE 阻塞期间若胜出者已提交，被锁行经 EPQ 重估不再匹配
+            # is_current 时查询返回 None（已知限制）；条件 UPDATE 会重新扫描
+            # 并捕获胜者已提交的当前行，保证翻转与后续插入基于最新已提交态
+            s.execute(
+                update(UserProfile)
+                .where(UserProfile.user_id == user_id,
+                       UserProfile.is_current.is_(True))
+                .values(is_current=False))
+            if current is None:  # EPQ 跳过路径：重读胜者版本用于自增
+                current = s.execute(
+                    select(UserProfile)
+                    .where(UserProfile.user_id == user_id)
+                    .order_by(UserProfile.id.desc())).scalars().first()
             new_version = (schema_version if schema_version is not None
                            else (current.schema_version + 1 if current else 1))
-            if current is not None:
-                current.is_current = False
             row = UserProfile(user_id=user_id, profile_json=profile,
                               schema_version=new_version, is_current=True)
             s.add(row)
