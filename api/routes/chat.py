@@ -1,0 +1,107 @@
+"""对话路由（2B/B2-7 资源集：chat；B2-3 item 5/6 的服务端落地）。
+
+- POST /chat：真流式 SSE（text/event-stream）——async 端点直接迭代
+  `FitnessAgent.handle_message`，逐事件下发，不再整段生成后一次性
+  返回（R-2B-11）；15 秒无事件发一次心跳（HeartbeatEvent）；
+- POST /chat/{session_id}/cancel：取消该会话进行中的编排（R-2B-11，
+  在编排步骤间生效）；
+- Agent 实例注册在 app.state（每个 (app 进程) 一个：LLM/工厂均
+  app 级注入），采集状态机按 (user_id, session_id) 跨请求保留
+  （决策 Z6，修复 R-2B-01 每请求重建导致的状态丢失）；
+- 新会话（无进行中采集且无有效档案）首轮主动下发第一个采集问题，
+  不消费首条用户消息（修复 R-2B-01 首问从不主动下发）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+
+from fastapi import APIRouter, Depends, Request, Response
+from fastapi.responses import StreamingResponse
+
+from agent import FitnessAgent
+from agent.events import AgentEvent, HeartbeatEvent
+from storage import repository as repo
+from storage.engine import EngineFactory
+
+from api.deps import get_factory, rate_limit, rls_context
+from api.schemas import ChatRequest
+
+router = APIRouter(prefix="/chat", tags=["chat"])
+
+_HEARTBEAT_SECONDS = 15.0
+
+
+def _get_agent(request: Request) -> FitnessAgent:
+    """取 app 级 Agent 实例（create_app 注入；缺省惰性创建）。"""
+    agent = getattr(request.app.state, "agent", None)
+    if agent is None:
+        agent = FitnessAgent(request.app.state.llm,
+                             factory=request.app.state.factory)
+        request.app.state.agent = agent
+    return agent
+
+
+def _sse(ev: AgentEvent, event_id: int) -> str:
+    return f"id: {event_id}\ndata: {ev.model_dump_json()}\n\n"
+
+
+async def _stream(agent: FitnessAgent, user_id: int, session_id: int,
+                  text: str) -> StreamingResponse:
+    """逐事件流式下发 + 空闲心跳（不取消在途的编排任务）。"""
+    async def gen():
+        event_id = 0
+        agen = agent.handle_message(user_id, session_id, text)
+        pending = {asyncio.create_task(agen.__anext__())}
+        try:
+            while True:
+                done, pending = await asyncio.wait(
+                    pending, timeout=_HEARTBEAT_SECONDS,
+                    return_when=asyncio.FIRST_COMPLETED)
+                if not done:  # 空闲超时 → 心跳保活
+                    event_id += 1
+                    yield _sse(HeartbeatEvent(), event_id)
+                    continue
+                try:
+                    ev = done.pop().result()
+                except StopAsyncIteration:
+                    break
+                event_id += 1
+                yield _sse(ev, event_id)
+                pending = {asyncio.create_task(agen.__anext__())}
+            event_id += 1
+            yield f"id: {event_id}\ndata: [DONE]\n\n"
+        finally:
+            for t in pending:
+                t.cancel()
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+@router.post("", dependencies=[Depends(rate_limit("api"))])
+async def chat(payload: ChatRequest, request: Request,
+               user=Depends(rls_context),
+               factory: EngineFactory | None = Depends(get_factory)):
+    session_id = payload.session_id
+    if session_id is None:
+        session_id = repo.create_session(user.id, factory=factory)
+    agent = _get_agent(request)
+    response = await _stream(agent, user.id, session_id, payload.text)
+    # R-2B-26：服务端创建的会话必须可获知——客户端据 X-Session-Id
+    # 续传以保留采集状态（否则每请求新会话，采集永远无法继续）
+    response.headers["X-Session-Id"] = str(session_id)
+    return response
+
+
+@router.post("/{session_id}/cancel", status_code=204,
+             dependencies=[Depends(rate_limit("api"))])  # R-2B-34
+async def cancel_session(session_id: int, request: Request,
+                         user=Depends(rls_context)):
+    _get_agent(request).cancel(user.id, session_id)
+    return Response(status_code=204)
+
+
+@router.get("/sessions", dependencies=[Depends(rate_limit("api"))])  # R-2B-34
+def list_sessions(user=Depends(rls_context),
+                  factory: EngineFactory | None = Depends(get_factory)):
+    return {"items": repo.list_user_sessions(user.id, factory=factory)}

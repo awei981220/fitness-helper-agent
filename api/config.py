@@ -1,0 +1,63 @@
+"""API 配置（2B/B2-7）：环境变量 → 配置对象。
+
+生产缺失关键项启动即报错（对齐 B1-6 的启动体验约定）。
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+
+from dotenv import load_dotenv  # R-2B-28：与 storage/engine 对齐 .env 加载
+
+
+@dataclass(frozen=True)
+class ApiSettings:
+    jwt_secret: str
+    access_token_ttl_seconds: int = 15 * 60        # 15 分钟（B2-7 item 1）
+    refresh_token_ttl_seconds: int = 30 * 24 * 3600  # 30 天滑动（B2-7 item 1）
+    jwt_algorithm: str = "HS256"
+    # CORS 白名单（B2-7 item 6）；逗号分隔，默认仅本机开发前端
+    cors_origins: tuple[str, ...] = ("http://localhost:5173",)
+    cookie_secure: bool = True                       # 生产 https
+    # 限流（B2-7 item 6）：窗口秒数与窗口内最大请求数
+    rate_limit_window_seconds: int = 60
+    rate_limit_max_requests: int = 60
+    auth_rate_limit_max_requests: int = 10           # 认证端点更严
+    csrf_cookie_name: str = "csrf_token"
+    refresh_cookie_name: str = "refresh_token"
+    # R-2B-03：找回密码开发通道——仅在显式开启时把重置令牌随响应返回
+    # （MVP 无邮件/短信网关）；生产绝不回传，走网关投递
+    password_reset_dev_channel: bool = False
+
+
+def load_settings() -> ApiSettings:
+    # R-2B-28：先加载 .env（不覆盖已导出变量），保证仅配置 .env 时
+    # JWT_SECRET / APP_ENV / PASSWORD_RESET_DEV_CHANNEL 一致生效
+    load_dotenv()
+    secret = os.getenv("JWT_SECRET")
+    env = os.getenv("APP_ENV", "").strip().lower()
+    if not secret:
+        # R-2B-15：fail-closed——仅显式声明 development/test 才允许开发
+        # 缺省密钥；其余（含 APP_ENV 未设置的部署）一律启动失败，
+        # 防"忘配 APP_ENV=production"落入已知密钥
+        if env in ("development", "dev", "test", "ci"):
+            secret = "dev-only-insecure-secret-change-me"
+        else:
+            raise RuntimeError(
+                "启动失败，缺少必需配置：JWT_SECRET"
+                f"（当前 APP_ENV={env or '未设置'}；"
+                "开发环境请显式设置 APP_ENV=development）")
+    origins = tuple(o.strip() for o in os.getenv(
+        "CORS_ORIGINS", "http://localhost:5173").split(",") if o.strip())
+    return ApiSettings(
+        jwt_secret=secret,
+        cors_origins=origins or ("http://localhost:5173",),
+        cookie_secure=env == "production",
+        password_reset_dev_channel=_env_flag(
+            "PASSWORD_RESET_DEV_CHANNEL"),
+    )
+
+
+def _env_flag(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
