@@ -483,9 +483,13 @@ class TestD11UserTimezone(MigratedDbTestBase):
         self.assertEqual(len(repo.list_checkins(uid)), 1)
 
     def test_future_beyond_local_tomorrow_rejected(self):
+        # R-2B-38：按用户时区计算"本地今天 +2"，不依赖服务器本地时钟
+        from zoneinfo import ZoneInfo
+        from datetime import datetime
         uid = repo.create_user("tz-ki", "h", timezone="Pacific/Kiritimati")
+        local_today = datetime.now(ZoneInfo("Pacific/Kiritimati")).date()
         with self.assertRaises(DomainError):
-            repo.upsert_checkin(uid, date.today() + timedelta(days=2),
+            repo.upsert_checkin(uid, local_today + timedelta(days=2),
                                 True, True)
 
     def test_unknown_timezone_rejected_loudly(self):

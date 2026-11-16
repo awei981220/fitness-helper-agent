@@ -623,5 +623,112 @@ class Test2AMigration(MigrationTestBase):
         engine.dispose()
 
 
+class Test2BMigration(MigrationTestBase):
+    """2B（B2-3/B2-4/B2-7，B2-9 item 4）：墓碑列、红线评估表、账户软删、
+    令牌三表、枚举 CHECK 约束，以及 downgrade 成对。"""
+
+    def _insp(self):
+        engine = create_engine(f"sqlite:///{self.tmp.name}")
+        return inspect(engine)
+
+    def test_upgrade_adds_columns_tables_and_checks(self):
+        self.upgrade()
+        insp = self._insp()
+
+        tables = set(insp.get_table_names())
+        for t in ("safety_assessments", "refresh_tokens", "revoked_tokens",
+                  "password_resets"):
+            self.assertIn(t, tables)
+
+        mem_cols = {c["name"] for c in insp.get_columns("memory_entries")}
+        self.assertTrue({"deleted_at", "deleted_by"}.issubset(mem_cols))
+        user_cols = {c["name"] for c in insp.get_columns("users")}
+        self.assertIn("deleted_at", user_cols)
+
+        # B2-9 item 4：CHECK 约束在位（SQLite 反射自建表 SQL）
+        msg_checks = [c["name"] for c in insp.get_check_constraints("messages")]
+        self.assertIn("ck_messages_role", msg_checks)
+        mem_checks = [c["name"]
+                      for c in insp.get_check_constraints("memory_entries")]
+        self.assertIn("ck_memory_kind", mem_checks)
+        self.assertIn("ck_memory_source", mem_checks)
+        plan_checks = [c["name"]
+                       for c in insp.get_check_constraints("workout_plans")]
+        self.assertIn("ck_plans_status", plan_checks)
+
+    def test_check_constraints_enforced_on_sqlite(self):
+        from sqlalchemy.exc import IntegrityError
+        self.upgrade()
+        engine = create_engine(f"sqlite:///{self.tmp.name}")
+        with engine.connect() as c:
+            c.execute(text("INSERT INTO users (username, password_hash,"
+                           " created_at, timezone) VALUES ('u1', 'h',"
+                           " '2026-11-16 00:00:00', 'Asia/Shanghai')"))
+            c.execute(text("INSERT INTO conversation_sessions (user_id,"
+                           " started_at) VALUES (1, '2026-11-16 00:00:00')"))
+            c.execute(text("INSERT INTO memory_entries (user_id, kind, content,"
+                           " source, confidence, created_at, updated_at)"
+                           " VALUES (1, 'fact', 'x', 'agent', 1.0,"
+                           " '2026-11-16 00:00:00', '2026-11-16 00:00:00')"))
+            c.commit()
+
+            def reject(stmt: str, params: dict | None = None) -> None:
+                # R-2B-32：断言 IntegrityError（非宽泛 Exception），且每次
+                # 失败后回滚——否则连接进入 PendingRollback，后续断言假阳性
+                with self.assertRaises(IntegrityError):
+                    c.execute(text(stmt), params or {})
+                    c.commit()
+                c.rollback()
+
+            for bad in ("system", "admin", ""):
+                reject("INSERT INTO messages (session_id, user_id,"
+                       " role, content) VALUES (1, 1, :r, 'x')", {"r": bad})
+            for bad in ("note", "秘密"):
+                reject("INSERT INTO memory_entries (user_id, kind,"
+                       " content) VALUES (1, :k, 'x')", {"k": bad})
+            reject("UPDATE memory_entries SET source = :s WHERE id = 1",
+                   {"s": "hacker"})
+            reject("INSERT INTO workout_plans (user_id, plan_json,"
+                   " plan_version, status) VALUES (1, '{}', 1, 'hacked')")
+        engine.dispose()
+
+    def test_safety_assessment_table_shape(self):
+        self.upgrade()
+        insp = self._insp()
+        cols = {c["name"]: c for c in insp.get_columns("safety_assessments")}
+        for name in ("user_id", "assessed_at", "blocked", "reasons_json",
+                     "profile_version", "source"):
+            self.assertIn(name, cols)
+        self.assertFalse(cols["blocked"]["nullable"])
+        names = {i["name"] for i in insp.get_indexes("safety_assessments")}
+        self.assertIn("ix_safety_user_assessed", names)
+
+    def test_downgrade_2b_pairwise(self):
+        self.upgrade()
+        self.downgrade("3f5a2c8d9e01")  # 回到 2A head
+        insp = self._insp()
+        tables = set(insp.get_table_names())
+        for t in ("safety_assessments", "refresh_tokens", "revoked_tokens",
+                  "password_resets"):
+            self.assertNotIn(t, tables)
+        mem_cols = {c["name"] for c in insp.get_columns("memory_entries")}
+        self.assertNotIn("deleted_at", mem_cols)
+        self.assertNotIn("deleted_by", mem_cols)
+        user_cols = {c["name"] for c in insp.get_columns("users")}
+        self.assertNotIn("deleted_at", user_cols)
+        msg_checks = [c["name"] for c in insp.get_check_constraints("messages")]
+        self.assertNotIn("ck_messages_role", msg_checks)
+        plan_checks = [c["name"]
+                       for c in insp.get_check_constraints("workout_plans")]
+        self.assertNotIn("ck_plans_status", plan_checks)
+
+    def test_upgrade_downgrade_upgrade_roundtrip(self):
+        self.upgrade()
+        self.downgrade("3f5a2c8d9e01")
+        self.upgrade()  # 往返不报错
+        insp = self._insp()
+        self.assertIn("safety_assessments", set(insp.get_table_names()))
+
+
 if __name__ == "__main__":
     unittest.main()

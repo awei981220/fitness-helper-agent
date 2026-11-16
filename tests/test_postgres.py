@@ -1002,6 +1002,46 @@ class TestPgRLS(PostgresTestBase):
         finally:
             engine.dispose()
 
+    def test_contextvar_hook_injects_via_session_scope(self):
+        """R-2A-08 收口：API 每请求钩子（contextvar）经 session_scope
+        自动注入——仓储层全程只传 factory，不感知 RLS。
+
+        覆盖三点：
+        1. 钩子设置后经 session_scope 读取 `current_setting` 为本人 id；
+        2. 同一会话内 RLS 策略按注入键隔离（只见自己消息）；
+        3. 钩子复位（请求结束）后新会话 fail-closed（空结果）。
+        """
+        from sqlalchemy import text as _text
+        from storage.engine import (
+            EngineFactory, reset_rls_request, rls_request_context,
+            session_scope,
+        )
+        self._upgrade_and_grant()
+        uid1, uid2 = self._seed_two_users_with_messages()
+        app_url = TEST_POSTGRES_URL.replace(
+            "postgres:postgres@", f"{self.ROLE}:rls-test@", 1)
+        factory = EngineFactory(app_url)
+        try:
+            token = rls_request_context(uid1)      # 模拟 API 依赖进入
+            try:
+                with session_scope(factory=factory) as s:
+                    got = s.execute(_text(
+                        "SELECT current_setting('app.user_id')")).scalar()
+                    self.assertEqual(got, str(uid1))
+                    rows = s.execute(_text(
+                        "SELECT content FROM messages ORDER BY id"
+                    )).fetchall()
+                    self.assertEqual([r[0] for r in rows], ["m-a"])
+            finally:
+                reset_rls_request(token)            # 模拟请求结束复位
+            # 复位后：新会话不注入，策略 fail-closed（空结果集）
+            with session_scope(factory=factory) as s:
+                rows = s.execute(_text(
+                    "SELECT content FROM messages ORDER BY id")).fetchall()
+            self.assertEqual(rows, [])
+        finally:
+            factory.dispose()
+
     def test_unset_user_id_is_fail_closed(self):
         self._upgrade_and_grant()
         self._seed_two_users_with_messages()
@@ -1091,6 +1131,96 @@ class TestPg2AMigration(PostgresTestBase):
             # schema_version 回填为 1；plan_version 经 1B 重排为 1..N（此处仅一行）
             self.assertEqual(plans, [(1, 1)])
             c.commit()
+
+
+class TestPg2BMigration(PostgresTestBase):
+    """R-2B-21：2B 迁移 PG 侧验证，与 SQLite 侧 Test2BMigration 成对。
+
+    重点验证方言分支：墓碑列/红线评估表/令牌三表/软删列建齐，
+    枚举 CHECK 约束在 PG 真实生效（拒写），downgrade 成对 + 往返。
+    """
+
+    ALEMBIC_MANAGED = True
+
+    def _upgrade(self, revision="head"):
+        from alembic import command
+        command.upgrade(_alembic_cfg(), revision)
+
+    def _downgrade(self, revision):
+        from alembic import command
+        command.downgrade(_alembic_cfg(), revision)
+
+    def test_2b_upgrade_adds_objects_and_enforces_checks(self):
+        def action():
+            self._upgrade("3f5a2c8d9e01")  # 2A head 形状
+            with psycopg.connect(PSYCOPG_URL, autocommit=True) as c:
+                c.execute("INSERT INTO users (username, password_hash,"
+                          " created_at, timezone)"
+                          " VALUES ('u1', 'h', '2026-11-16 00:00:00',"
+                          " 'Asia/Shanghai')")
+            self._upgrade()  # 2B：加表/加列/加 CHECK
+        _run_with_db_url(action)
+        with psycopg.connect(PSYCOPG_URL) as c:
+            tables = {r[0] for r in c.execute(
+                "SELECT table_name FROM information_schema.tables"
+                " WHERE table_schema = 'public'")}
+            for t in ("safety_assessments", "refresh_tokens", "revoked_tokens",
+                      "password_resets"):
+                self.assertIn(t, tables)
+            mem_cols = {r[0] for r in c.execute(
+                "SELECT column_name FROM information_schema.columns"
+                " WHERE table_name = 'memory_entries'")}
+            self.assertTrue({"deleted_at", "deleted_by"}.issubset(mem_cols))
+            user_cols = {r[0] for r in c.execute(
+                "SELECT column_name FROM information_schema.columns"
+                " WHERE table_name = 'users'")}
+            self.assertIn("deleted_at", user_cols)
+            # 枚举 CHECK 约束在 PG 真实生效（拒写），事务中止后回滚续测
+            with self.assertRaises(psycopg.errors.CheckViolation):
+                c.execute("INSERT INTO workout_plans (user_id, plan_json,"
+                          " plan_version, status, created_at,"
+                          " schema_version) VALUES (1, '{}', 1, 'hacked',"
+                          " '2026-11-16 00:00:00', 1)")
+            c.rollback()
+            c.execute("INSERT INTO conversation_sessions (user_id,"
+                      " started_at) VALUES (1, '2026-11-16 00:00:00')")
+            with self.assertRaises(psycopg.errors.CheckViolation):
+                c.execute("INSERT INTO messages (session_id, user_id, role,"
+                          " content, created_at) VALUES (1, 1, 'admin', 'x',"
+                          " '2026-11-16 00:00:00')")
+            c.rollback()
+
+    def test_2b_downgrade_pairwise(self):
+        def action():
+            self._upgrade()
+            self._downgrade("3f5a2c8d9e01")  # 回到 2A head
+        _run_with_db_url(action)
+        with psycopg.connect(PSYCOPG_URL) as c:
+            tables = {r[0] for r in c.execute(
+                "SELECT table_name FROM information_schema.tables"
+                " WHERE table_schema = 'public'")}
+            for t in ("safety_assessments", "refresh_tokens", "revoked_tokens",
+                      "password_resets"):
+                self.assertNotIn(t, tables)
+            mem_cols = {r[0] for r in c.execute(
+                "SELECT column_name FROM information_schema.columns"
+                " WHERE table_name = 'memory_entries'")}
+            self.assertNotIn("deleted_at", mem_cols)
+            self.assertNotIn("deleted_by", mem_cols)
+
+    def test_2b_upgrade_downgrade_upgrade_roundtrip(self):
+        def action():
+            self._upgrade()
+            self._downgrade("3f5a2c8d9e01")
+            self._upgrade()
+        _run_with_db_url(action)
+        with psycopg.connect(PSYCOPG_URL) as c:
+            n = c.execute("SELECT COUNT(*) FROM information_schema.tables"
+                          " WHERE table_schema = 'public' AND table_name"
+                          " = 'safety_assessments'").fetchone()[0]
+            self.assertEqual(n, 1)
+
+
 
 
 if __name__ == "__main__":

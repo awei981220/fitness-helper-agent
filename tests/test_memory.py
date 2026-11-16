@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # 支持单模块运行（R-1A-15）
 
 from memory.manager import (
+    _SNAPSHOT_CACHE,
     SNAPSHOT_CACHE_MAX_ENTRIES, SNAPSHOT_TTL_SECONDS, MemoryManager, recall,
 )
 from storage import repository as repo
@@ -32,9 +33,11 @@ class MemoryTestBase(unittest.TestCase):
         os.environ["DATABASE_URL"] = f"sqlite:///{self.tmp.name}"
         reset_engine()
         init_db()
+        _SNAPSHOT_CACHE.clear()  # R-2B-17：模块级共享缓存须逐用例隔离
         self.mgr = MemoryManager()
 
     def tearDown(self):
+        _SNAPSHOT_CACHE.clear()
         reset_engine()
         if self._old_url is None:
             os.environ.pop("DATABASE_URL", None)
@@ -181,7 +184,7 @@ class TestUserSnapshot(MemoryTestBase):
         self.assertEqual(len(snap7.recent_weight_trend), 7)
         self.assertEqual(len(snap14.recent_weight_trend), 10)  # 只有 10 条，全取
         self.assertIsNot(snap7, snap14)
-        self.assertEqual(len(self.mgr._snapshot_cache), 2)  # 两个 key 各一份
+        self.assertEqual(len(_SNAPSHOT_CACHE), 2)  # 两个 key 各一份
         # 再取 7 天命中缓存，不新增条目
         self.assertIs(self.mgr.get_user_snapshot(uid, weight_days=7), snap7)
 
@@ -198,10 +201,10 @@ class TestUserSnapshot(MemoryTestBase):
         uid = self.make_user()
         self.mgr.get_user_snapshot(uid, weight_days=7)
         self.mgr.get_user_snapshot(uid, weight_days=14)
-        self.assertEqual(len(self.mgr._snapshot_cache), 2)
+        self.assertEqual(len(_SNAPSHOT_CACHE), 2)
 
         self.mgr.invalidate_user(uid)
-        self.assertEqual(len(self.mgr._snapshot_cache), 0)
+        self.assertEqual(len(_SNAPSHOT_CACHE), 0)
         snap = self.mgr.get_user_snapshot(uid, weight_days=7)
         self.assertIsNot(snap, self.mgr.get_user_snapshot(uid, weight_days=14))
 
@@ -221,13 +224,13 @@ class TestUserSnapshot(MemoryTestBase):
                 first_uid = uid
             self.mgr.get_user_snapshot(uid)
 
-        self.assertEqual(len(self.mgr._snapshot_cache),
+        self.assertEqual(len(_SNAPSHOT_CACHE),
                          SNAPSHOT_CACHE_MAX_ENTRIES)
-        self.assertNotIn((first_uid, 7), self.mgr._snapshot_cache)  # 最老已淘汰
+        self.assertNotIn((first_uid, 7), _SNAPSHOT_CACHE)  # 最老已淘汰
         # 重取最老用户：重新计算（不是原对象），且淘汰后仍不超上限
         snap = self.mgr.get_user_snapshot(first_uid)  # 重新计算，能组装即可
         self.assertIsNone(snap.profile)
-        self.assertEqual(len(self.mgr._snapshot_cache),
+        self.assertEqual(len(_SNAPSHOT_CACHE),
                          SNAPSHOT_CACHE_MAX_ENTRIES)
 
     def test_snapshot_cache_ttl_expiry(self):

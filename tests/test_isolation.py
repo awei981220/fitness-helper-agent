@@ -53,8 +53,18 @@ class IsolationTestBase(unittest.TestCase):
 # - create_user：用户注册本身是"用户尚未存在"的操作，天然无 user_id
 # - get_exercise / list_exercises（2A/B2-1/E1/D12）：exercises 是全局只读
 #   共享动作目录，无 user_id 维度；seed 只走迁移，运行期无公开写接口
-_NO_USER_ID_WHITELIST = {"get_user_by_username", "create_user",
-                         "get_exercise", "list_exercises"}
+# - 2B/B2-7 令牌生命周期：登录/刷新/登出/找回发生在认证完成之前，
+#   一律按令牌 hash / jti 定位（hash 即不可枚举凭证），天然无 user_id；
+#   purge_due_deletions 为系统级到期清理（管理员操作），按时间扫描
+_NO_USER_ID_WHITELIST = {
+    "get_user_by_username", "create_user", "get_exercise", "list_exercises",
+    "get_refresh_token", "revoke_refresh_token", "rotate_refresh_token",
+    "revoke_access_token", "is_access_token_revoked",
+    "consume_password_reset", "purge_due_deletions",
+    # R-2B-31：revoked_tokens 过期行系统级清扫（按时间扫描，与
+    # purge_due_deletions 同类；触发点固定为吊销/登出写路径）
+    "purge_expired_revoked_tokens",
+}
 
 
 class TestInterfaceAudit(IsolationTestBase):
