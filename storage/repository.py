@@ -17,6 +17,10 @@
   不按 session_date 更新；并发撞唯一索引在新事务重查再更新）；
 - B1-7：get_user 返回 UserPublic（不含 password_hash），
   get_user_by_username 返回 UserAuthDTO（仅 auth 层用）；
+- 2A/B2-2：append_message 随消息落 user_id（RLS 隔离键，取自已校验
+  归属的会话）；2A/B2-1/D12/E1：exercises 目录全局只读（白名单豁免，
+  理由见 test_isolation）；2A/D4：checkins 不再携带体重（统一走
+  body_records）；2A/D11：打卡/记录/日志接口做日期范围校验；
 - 所有公开函数接受可选 factory 参数（测试/FastAPI 依赖注入，R-1A-05）；
 - 本文件不 import langchain 等任何框架。
 """
@@ -24,7 +28,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -34,11 +39,38 @@ from storage.errors import (
     ConflictError, DomainError, NotFoundError, PermissionDeniedError,
 )
 from storage.models import (
-    BodyRecord, Checkin, ConversationSession, MemoryEntry, Message,
+    BodyRecord, Checkin, ConversationSession, Exercise, MemoryEntry, Message,
     User, UserProfile, WorkoutLog, WorkoutPlan, _utcnow,
 )
 
 _UNSET = object()  # B1-1：区分"未传"与"显式传 None"的哨兵
+
+
+def _validate_record_date(user, d: date) -> None:
+    """2A/D11：服务端日期范围校验（打卡/记录接口拒绝越界值）。
+
+    - 不早于账户创建日（防伪造早于注册的过期日期）；
+    - 不晚于当前日期 +1 天（时区冗余：客户端按本地日期提交，允许跨时区
+      差一天的"明天"；防伪造远超未来的日期）。
+
+    R-2A-03：创建日与"今天"均按 user.timezone 换算（B2-5 item 9）——
+    created_at 为 UTC naive，直接 .date() 在负偏移时区会把创建日算早一天，
+    可能拒绝合法的"本地同日"记录；时区非法响亮失败（配置错误不静默回退）。
+    """
+    tz_name = getattr(user, "timezone", None) or "Asia/Shanghai"
+    try:
+        tz = ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        raise DomainError(f"用户时区 {tz_name!r} 无法识别，写入被拒绝")
+    created_day = user.created_at.replace(
+        tzinfo=timezone.utc).astimezone(tz).date()
+    today = datetime.now(tz).date()
+    if d < created_day:
+        raise DomainError(
+            f"日期 {d} 早于账户创建日 {created_day}（{tz_name}），写入被拒绝")
+    if d > today + timedelta(days=1):
+        raise DomainError(
+            f"日期 {d} 晚于当前日期 +1 天（{tz_name}），写入被拒绝")
 
 
 def _is_unique_conflict(e: IntegrityError) -> bool:
@@ -83,9 +115,15 @@ def _retry_update_after_unique_conflict(model, user_id: int, date_field: str,
 
 @dataclass(frozen=True)
 class UserPublic:
-    """对外公开的用户信息（B1-7 DTO）：不含 password_hash，可安全进 API 响应。"""
+    """对外公开的用户信息（B1-7 DTO）：不含 password_hash，可安全进 API 响应。
+
+    2A/B2-5：含 timezone（周复盘基准）与 consent 记录（数据权利）。
+    """
     id: int
     username: str
+    timezone: str
+    consent_version: str | None
+    consent_at: datetime | None
     created_at: datetime
 
 
@@ -99,12 +137,29 @@ class UserAuthDTO:
 
 
 def create_user(username: str, password_hash: str,
+                timezone: str | None = None,
+                consent_version: str | None = None,
                 factory: EngineFactory | None = None) -> int:
+    """注册新用户（B2-5：可携带时区与首次同意记录）。"""
     with session_scope(factory=factory) as s:
-        user = User(username=username, password_hash=password_hash)
+        user = User(username=username, password_hash=password_hash,
+                    timezone=timezone or "Asia/Shanghai",
+                    consent_version=consent_version,
+                    consent_at=_utcnow() if consent_version else None)
         s.add(user)
         s.flush()
         return user.id
+
+
+def record_consent(user_id: int, version: str,
+                   factory: EngineFactory | None = None) -> None:
+    """记录隐私政策/同意版本与时间（B2-5 item 8，数据权利审计）。"""
+    with session_scope(factory=factory) as s:
+        user = s.get(User, user_id)
+        if user is None:
+            raise DomainError(f"用户 {user_id} 不存在，写入被拒绝")
+        user.consent_version = version
+        user.consent_at = _utcnow()
 
 
 def get_user_by_username(username: str,
@@ -132,7 +187,9 @@ def get_user(user_id: int, factory: EngineFactory | None = None
         u = s.get(User, user_id)
         if u is None:
             return None
-        return UserPublic(id=u.id, username=u.username, created_at=u.created_at)
+        return UserPublic(id=u.id, username=u.username, timezone=u.timezone,
+                          consent_version=u.consent_version,
+                          consent_at=u.consent_at, created_at=u.created_at)
 
 
 # ---------------------------------------------------------------------------
@@ -243,14 +300,16 @@ def _idempotent_upsert(model, user_id: int, date_field: str,
     if none_required:
         raise DomainError(f"必填字段不能显式置空: {none_required}")
     with session_scope(factory=factory) as s:
+        user = s.get(User, user_id)
+        if user is None:
+            raise DomainError(f"用户 {user_id} 不存在，写入被拒绝")  # R-1A-01
+        _validate_record_date(user, date_value)  # 2A/D11：日期范围校验
         result = s.execute(
             update(model)
             .where(getattr(model, "user_id") == user_id,
                    getattr(model, date_field) == date_value)
             .values(**values))
         if result.rowcount == 0:
-            if s.get(User, user_id) is None:
-                raise DomainError(f"用户 {user_id} 不存在，写入被拒绝")  # R-1A-01
             missing = [k for k in required_keys if k not in values]
             if missing:
                 raise DomainError(f"首次写入缺少必填字段: {missing}")
@@ -348,9 +407,24 @@ def create_plan(user_id: int, plan: dict,
             max_version = s.execute(
                 select(func.coalesce(func.max(WorkoutPlan.plan_version), 0))
                 .where(WorkoutPlan.user_id == user_id)).scalar_one()
+            # B2-1/B2-8：plan_json 契约版本入库（缺省 1，须为正整数）；
+            # R-2A-11：高于当前契约版本拒绝写入——否则写进去的计划
+            # 经 upcast_plan 读不回来（写读不对称）
+            from contracts.plan import PLAN_SCHEMA_VERSION
+            plan_schema_version = plan.get("schema_version", 1)
+            if (not isinstance(plan_schema_version, int)
+                    or isinstance(plan_schema_version, bool)
+                    or plan_schema_version < 1):
+                raise DomainError(
+                    f"plan schema_version 须为正整数，实际: {plan_schema_version!r}")
+            if plan_schema_version > PLAN_SCHEMA_VERSION:
+                raise DomainError(
+                    f"plan schema_version {plan_schema_version} 高于当前支持的 "
+                    f"{PLAN_SCHEMA_VERSION}，写入被拒绝（请升级应用）")
             row = WorkoutPlan(user_id=user_id, plan_json=plan,
-                              plan_version=max_version + 1, status="active",
-                              activated_at=_utcnow())
+                              plan_version=max_version + 1,
+                              schema_version=plan_schema_version,
+                              status="active", activated_at=_utcnow())
             s.add(row)
             s.flush()
             return row.id
@@ -367,12 +441,24 @@ def create_plan(user_id: int, plan: dict,
 
 def get_active_plan(user_id: int,
                     factory: EngineFactory | None = None) -> dict | None:
+    """读取 active 计划 plan_json（R-2A-01：读取侧统一过 upcast_plan——
+    旧数据（无 schema_version）按 v1 通过，高于当前契约版本拒绝读取；
+    形状校验属写入侧/API 层职责，见 R-2A-10/2B）。
+
+    R-2A-12：契约层的 ValueError 统一映射为 DomainError（仓储层错误约定），
+    由调用方（API 层）决定 HTTP 语义。"""
+    from contracts.plan import upcast_plan  # 局部导入避免顶层循环
     with session_scope(factory=factory) as s:
         row = s.execute(
             select(WorkoutPlan)
             .where(WorkoutPlan.user_id == user_id,
                    WorkoutPlan.status == "active")).scalars().first()
-        return row.plan_json if row else None
+        if row is None:
+            return None
+        try:
+            return upcast_plan(row.plan_json)
+        except ValueError as e:
+            raise DomainError(str(e)) from e
 
 
 def _validate_plan_ownership(s, plan_id: int | None, user_id: int) -> None:
@@ -386,14 +472,30 @@ def _validate_plan_ownership(s, plan_id: int | None, user_id: int) -> None:
         raise PermissionDeniedError("无权引用其他用户的计划")
 
 
+def _validate_exercise_id(s, exercise_id: str | None) -> None:
+    """exercise_id 目录校验（B2-1）：非空时必须在 exercises 目录中存在。"""
+    if exercise_id is None:
+        return
+    if s.get(Exercise, exercise_id) is None:
+        raise DomainError(f"动作 {exercise_id} 不在目录中，写入被拒绝")
+
+
 def _insert_workout_log(s, user_id: int, session_date: date,
                         exercise_name: str, sets: list,
                         plan_id: int | None, rpe: float | None,
                         duration_min: int | None, note: str | None,
-                        idempotency_key: str | None) -> int:
+                        idempotency_key: str | None,
+                        exercise_id: str | None,
+                        slot_id: str | None) -> int:
+    user = s.get(User, user_id)
+    if user is None:
+        raise DomainError(f"用户 {user_id} 不存在，写入被拒绝")  # R-1A-01
+    _validate_record_date(user, session_date)  # 2A/D11
     _validate_plan_ownership(s, plan_id, user_id)
+    _validate_exercise_id(s, exercise_id)
     row = WorkoutLog(user_id=user_id, plan_id=plan_id,
                      session_date=session_date, exercise_name=exercise_name,
+                     exercise_id=exercise_id, slot_id=slot_id,
                      sets_json=sets, rpe=rpe, duration_min=duration_min,
                      note=note, idempotency_key=idempotency_key)
     s.add(row)
@@ -405,16 +507,27 @@ def _apply_workout_log_payload(s, row: WorkoutLog, *, session_date: date,
                                exercise_name: str, sets: list,
                                plan_id: int | None, rpe: float | None,
                                duration_min: int | None,
-                               note: str | None) -> None:
-    """幂等重试的载荷更新：整单替换业务字段（调用方重试须发完整载荷）。"""
+                               note: str | None,
+                               exercise_id: str | None,
+                               slot_id: str | None) -> None:
+    """幂等重试的载荷更新：整单替换业务字段（调用方重试须发完整载荷）。
+
+    R-2A-09：更新命中即刷新 updated_at 审计字段（ORM onupdate 兜底）。"""
+    user = s.get(User, row.user_id)
+    if user is not None:
+        _validate_record_date(user, session_date)  # 2A/D11
     _validate_plan_ownership(s, plan_id, row.user_id)
+    _validate_exercise_id(s, exercise_id)
     row.session_date = session_date
     row.exercise_name = exercise_name
+    row.exercise_id = exercise_id
+    row.slot_id = slot_id
     row.sets_json = sets
     row.plan_id = plan_id
     row.rpe = rpe
     row.duration_min = duration_min
     row.note = note
+    row.updated_at = _utcnow()
 
 
 def upsert_workout_log_by_key(user_id: int, key: str | None,
@@ -423,20 +536,27 @@ def upsert_workout_log_by_key(user_id: int, key: str | None,
                               rpe: float | None = None,
                               duration_min: int | None = None,
                               note: str | None = None,
-                              factory: EngineFactory | None = None) -> int:
+                              factory: EngineFactory | None = None, *,
+                              exercise_id: str | None = None,
+                              slot_id: str | None = None) -> int:
     """按 (user_id, idempotency_key) 幂等写训练日志（B1-11，专用 helper）。
 
     - key=None → 普通 insert（同日多条原样插入，V2 决策）；
     - key 非空 → 命中则整单替换业务字段，未命中则 insert；不按 session_date 更新；
     - 并发撞唯一索引 → 在**新 session_scope** 重查再更新（不在失败事务内，
       B 组决策 5）；重查未命中抛 DomainError（R-1A-01 纪律）；
-    - plan_id 归属校验 insert / update 两路都保留（B1-2）。
+    - plan_id 归属校验 insert / update 两路都保留（B1-2）；
+    - exercise_id（B2-1，keyword-only）非空时须命中动作目录；exercise_name
+      始终保留作展示快照；
+    - slot_id（B2-8/R-2A-02，keyword-only）定位计划槽位（自由训练为 None）；
+      槽位归属 plan_json 的校验随 2B 计划写路径。
     """
     if key is None:
         with session_scope(factory=factory) as s:
             return _insert_workout_log(s, user_id, session_date,
                                        exercise_name, sets, plan_id, rpe,
-                                       duration_min, note, None)
+                                       duration_min, note, None, exercise_id,
+                                       slot_id)
     try:
         with session_scope(factory=factory) as s:
             existing = s.execute(
@@ -447,11 +567,13 @@ def upsert_workout_log_by_key(user_id: int, key: str | None,
             if existing is None:
                 return _insert_workout_log(s, user_id, session_date,
                                            exercise_name, sets, plan_id, rpe,
-                                           duration_min, note, key)
+                                           duration_min, note, key, exercise_id,
+                                           slot_id)
             _apply_workout_log_payload(
                 s, existing, session_date=session_date,
                 exercise_name=exercise_name, sets=sets, plan_id=plan_id,
-                rpe=rpe, duration_min=duration_min, note=note)
+                rpe=rpe, duration_min=duration_min, note=note,
+                exercise_id=exercise_id, slot_id=slot_id)
             return existing.id
     except IntegrityError as e:
         if not _is_unique_conflict(e):
@@ -469,7 +591,8 @@ def upsert_workout_log_by_key(user_id: int, key: str | None,
             _apply_workout_log_payload(
                 s, existing, session_date=session_date,
                 exercise_name=exercise_name, sets=sets, plan_id=plan_id,
-                rpe=rpe, duration_min=duration_min, note=note)
+                rpe=rpe, duration_min=duration_min, note=note,
+                exercise_id=exercise_id, slot_id=slot_id)
             return existing.id
 
 
@@ -479,18 +602,20 @@ def add_workout_log(user_id: int, session_date: date, exercise_name: str,
                     duration_min: int | None = None,
                     note: str | None = None,
                     factory: EngineFactory | None = None, *,
-                    idempotency_key: str | None = None) -> int:
+                    idempotency_key: str | None = None,
+                    exercise_id: str | None = None,
+                    slot_id: str | None = None) -> int:
     """写训练日志；plan_id 非空时同事务校验归属（B1-2）。
 
     idempotency_key 非空时按 (user_id, key) 幂等（B1-11，详见
     upsert_workout_log_by_key）；key=None 走普通 insert。
     factory 保持位置参数兼容（R-1B-05：旧调用可按位置传 factory），
-    idempotency_key 为 keyword-only。
+    idempotency_key / exercise_id / slot_id 为 keyword-only。
     """
     return upsert_workout_log_by_key(
         user_id, idempotency_key, session_date, exercise_name, sets,
         plan_id=plan_id, rpe=rpe, duration_min=duration_min, note=note,
-        factory=factory)
+        factory=factory, exercise_id=exercise_id, slot_id=slot_id)
 
 
 # ---------------------------------------------------------------------------
@@ -499,15 +624,19 @@ def add_workout_log(user_id: int, session_date: date, exercise_name: str,
 
 def upsert_checkin(user_id: int, checkin_date: date,
                    workout_done=_UNSET, diet_followed=_UNSET, *,
-                   weight_kg=_UNSET, note=_UNSET,
+                   note=_UNSET,
                    factory: EngineFactory | None = None) -> None:
     """PATCH 语义：只更新显式传入字段；首次写入必填两个布尔。
 
     位置参数保持兼容：既有 `upsert_checkin(uid, d, True, True)` 调用不变。
+
+    兼容性说明（2A/D4）：体重不再随打卡写入——checkins.weight_kg 列已移除，
+    体重统一走 upsert_body_record（迁移时已把历史打卡体重 backfill 到
+    body_records）。旧关键字调用 `weight_kg=...` 将抛 TypeError（响亮失败）。
     """
     pairs = (("workout_done", workout_done),
              ("diet_followed", diet_followed),
-             ("weight_kg", weight_kg), ("note", note))
+             ("note", note))
     values = {k: v for k, v in pairs if v is not _UNSET}
     try:
         _idempotent_upsert(Checkin, user_id, "checkin_date",
@@ -531,8 +660,55 @@ def list_checkins(user_id: int, days: int | None = None,
             q = q.limit(days)
         rows = s.execute(q).scalars().all()
         return [{"date": r.checkin_date, "workout_done": r.workout_done,
-                 "diet_followed": r.diet_followed, "weight_kg": r.weight_kg,
-                 "note": r.note} for r in rows]
+                 "diet_followed": r.diet_followed,
+                 "note": r.note} for r in rows]  # D4：体重走 body_records
+
+
+# ---------------------------------------------------------------------------
+# 动作目录（2A/B2-1/D12/E1：全局只读共享目录，无 user_id 维度）
+# ---------------------------------------------------------------------------
+
+def _exercise_to_dict(r: Exercise) -> dict:
+    return {"id": r.id, "name": r.name, "pattern": r.pattern,
+            "primary_muscles": list(r.primary_muscles or []),
+            "equipment": r.equipment, "level": r.level,
+            "contraindications": list(r.contraindications or []),
+            "aliases": list(r.aliases or []), "source_ref": r.source_ref}
+
+
+def list_exercises(equipment: str | None = None, level: str | None = None,
+                   pattern: str | None = None,
+                   exclude_contraindications: list | None = None,
+                   factory: EngineFactory | None = None) -> list[dict]:
+    """动作目录只读查询（B2-1 item 5 验收：按 equipment/level/
+    contraindications 过滤）。
+
+    E1：本函数经接口审计白名单豁免（无 user_id）——exercises 是全局只读
+    共享目录，无用户维度；seed 只走迁移，运行期无公开写接口。
+    """
+    with session_scope(factory=factory) as s:
+        q = select(Exercise).order_by(Exercise.id)
+        if equipment:
+            q = q.where(Exercise.equipment == equipment)
+        if level:
+            q = q.where(Exercise.level == level)
+        if pattern:
+            q = q.where(Exercise.pattern == pattern)
+        rows = s.execute(q).scalars().all()
+        result = [_exercise_to_dict(r) for r in rows]
+    if exclude_contraindications:
+        banned = set(exclude_contraindications)
+        result = [r for r in result
+                  if not banned.intersection(r["contraindications"])]
+    return result
+
+
+def get_exercise(exercise_id: str,
+                 factory: EngineFactory | None = None) -> dict | None:
+    """按稳定 id 查目录条目（E1 白名单同 list_exercises）。"""
+    with session_scope(factory=factory) as s:
+        r = s.get(Exercise, exercise_id)
+        return _exercise_to_dict(r) if r else None
 
 
 # ---------------------------------------------------------------------------
@@ -564,8 +740,11 @@ def append_message(session_id: int, user_id: int, role: str,
                    content: str,
                    factory: EngineFactory | None = None) -> int:
     with session_scope(factory=factory) as s:
-        _owned_session(s, session_id, user_id)
-        row = Message(session_id=session_id, role=role, content=content)
+        sess = _owned_session(s, session_id, user_id)
+        # B2-2：user_id 随消息落库（RLS 隔离键 + 审计直查维度），
+        # 取自已校验归属的会话，保证与会话属主一致
+        row = Message(session_id=session_id, user_id=sess.user_id,
+                      role=role, content=content)
         s.add(row)
         s.flush()
         return row.id

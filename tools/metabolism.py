@@ -53,13 +53,19 @@ class InfeasibleTargetError(ValueError):
     """目标热量无法容纳蛋白+脂肪（结构不可行），拒绝而非静默碳水归零（B1-10）。"""
 
 
+# 2A/B2-5/D10：绝对热量下限 kcal/d——max(BMR, 女 1200 / 男 1500)
+# （女性 1200 / 男性 1500 为常用临床安全下限；不得低于基础代谢）
+KCAL_FLOOR_BY_SEX = {"female": 1200, "male": 1500}
+
+
 @dataclass
 class TDEEResult:
     bmr: float            # 基础代谢 kcal/d
     tdee: float           # 每日总消耗 kcal/d
     goal: str             # maintain / cut / bulk
-    target_kcal: float    # 目标每日热量 kcal/d
+    target_kcal: float    # 目标每日热量 kcal/d（已应用 D10 下限）
     source: str           # 公式出处说明
+    floor_applied: bool = False  # 2A/D10：目标热量是否被绝对下限抬高
 
 
 @dataclass
@@ -110,11 +116,16 @@ def calc_tdee(weight_kg: float, height_cm: float, age: int, sex: str,
 
     返回值取舍规则：cut 取下限缺口（-25% 改为 -15%，即更保守的缺口），
     bulk 取上限盈余（+15%），均为常用推荐的中等偏保守值。
+
+    2A/B2-5/D10：目标热量不得低于绝对下限 max(BMR, 女 1200 / 男 1500)，
+    触发下限时 target_kcal 抬升至下限并置 floor_applied=True（需临床复核）。
     """
     if activity not in ACTIVITY_FACTORS:
         raise ValueError(f"activity 必须是 {list(ACTIVITY_FACTORS)} 之一")
     if goal not in ("maintain", "cut", "bulk"):
         raise ValueError("goal 必须是 maintain / cut / bulk")
+    if sex not in KCAL_FLOOR_BY_SEX:
+        raise ValueError("sex 应为 'male' 或 'female'")
 
     bmr = calc_bmr_mifflin(weight_kg, height_cm, age, sex)
     tdee = bmr * ACTIVITY_FACTORS[activity]
@@ -126,13 +137,20 @@ def calc_tdee(weight_kg: float, height_cm: float, age: int, sex: str,
     else:
         target = tdee
 
+    floor = max(bmr, KCAL_FLOOR_BY_SEX[sex])          # D10 绝对下限
+    floor_applied = target < floor
+    if floor_applied:
+        target = floor
+
     return TDEEResult(
         bmr=round(bmr),
         tdee=round(tdee),
         goal=goal,
         target_kcal=round(target),
         source="Mifflin-St Jeor (1990) + Harris-Benedict 活动系数；"
-               "增肌/减脂幅度参考 ISSN 立场声明与 Iraki et al. (2019)",
+               "增肌/减脂幅度参考 ISSN 立场声明与 Iraki et al. (2019)；"
+               "绝对下限 max(BMR, 女1200/男1500)（2A/D10，需临床复核）",
+        floor_applied=floor_applied,
     )
 
 

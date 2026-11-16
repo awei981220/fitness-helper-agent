@@ -17,7 +17,7 @@ import threading
 from contextlib import contextmanager
 
 from dotenv import load_dotenv
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.orm import Session, sessionmaker
@@ -179,3 +179,23 @@ def session_scope(url: str | None = None, factory: EngineFactory | None = None) 
         raise
     finally:
         session.close()
+
+
+def set_rls_context(session: Session, user_id: int) -> None:
+    """2A/B2-2（R-2A-08）：注入 RLS 隔离键 `app.user_id`（仅 PostgreSQL）。
+
+    应用角色（非 owner、无 BYPASSRLS）访问 messages 时，须在每个事务内
+    调用本函数，否则策略 fail-closed（不可见/拒绝写）。SQLite 无 RLS，
+    为 no-op（双引擎同码路径）。生产部署约束（整改方案 B2-2）：
+    DATABASE_URL 须使用非超级用户的应用角色，否则策略被 BYPASSRLS 绕过。
+
+    每请求钩子（FastAPI 依赖注入统一调用）属 2B API 层职责；本函数为
+    storage 层提供的唯一注入入口，测试（tests/test_postgres.py::TestPgRLS）
+    经真实应用角色连接验证其行为。
+    """
+    bind = getattr(session, "bind", None)
+    dialect = getattr(session, "dialect", None) or getattr(bind, "dialect", None)
+    if dialect is None or dialect.name != "postgresql":
+        return
+    session.execute(text("SELECT set_config('app.user_id', :uid, true)"),
+                    {"uid": str(int(user_id))})

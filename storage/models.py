@@ -31,12 +31,16 @@ class Base(DeclarativeBase):
 
 
 class User(Base):
-    """用户账户。"""
+    """用户账户。2A/B2-5：timezone（周复盘/日期校验基准）、consent 记录。"""
     __tablename__ = "users"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     username: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     password_hash: Mapped[str] = mapped_column(String(256), nullable=False)
+    timezone: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="Asia/Shanghai")  # B2-5/D11
+    consent_version: Mapped[str | None] = mapped_column(String(16))  # B2-5
+    consent_at: Mapped[datetime | None] = mapped_column(DateTime)     # B2-5
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
 
 
@@ -61,7 +65,10 @@ class UserProfile(Base):
 
 
 class BodyRecord(Base):
-    """身体指标时序（体重/体脂/腰围）。同日重复提交 = 更新（幂等）。"""
+    """身体指标时序（体重/体脂/腰围）。同日重复提交 = 更新（幂等）。
+
+    2A/B2-8：updated_at 记录最后一次修正时间（保留修正历史审计）。
+    """
     __tablename__ = "body_records"
     __table_args__ = (
         UniqueConstraint("user_id", "record_date", name="uq_body_user_date"),
@@ -75,10 +82,12 @@ class BodyRecord(Base):
     body_fat_pct: Mapped[float | None] = mapped_column(Float)
     waist_cm: Mapped[float | None] = mapped_column(Float)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime, default=_utcnow, onupdate=_utcnow)  # B2-8
 
 
 class WorkoutPlan(Base):
-    """训练计划版本。"""
+    """训练计划版本。2A/B2-1/B2-8：schema_version 为 plan_json 契约版本。"""
     __tablename__ = "workout_plans"
     __table_args__ = (
         Index("ix_plans_user_status", "user_id", "status"),
@@ -95,6 +104,8 @@ class WorkoutPlan(Base):
         ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     plan_json: Mapped[dict] = mapped_column(JSON, nullable=False)
     plan_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    schema_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1)  # B2-1/B2-8：plan_json 契约版本
     status: Mapped[str] = mapped_column(
         String(16), nullable=False, default="active")  # active/completed/archived
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
@@ -116,16 +127,29 @@ class WorkoutLog(Base):
     plan_id: Mapped[int | None] = mapped_column(ForeignKey("workout_plans.id"))
     session_date: Mapped[date] = mapped_column(Date, nullable=False)
     exercise_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    # B2-1/D12：目录外键（可空，自定义动作不写）；exercise_name 保留作展示快照
+    exercise_id: Mapped[str | None] = mapped_column(
+        ForeignKey("exercises.id"), nullable=True)
+    # B2-8/R-2A-02：日志定位计划槽位（plan_json weeks[].days[].slots[].slot_id），
+    # 可空（自由训练无槽位）；slot 归属校验随 2B 计划写路径
+    slot_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     sets_json: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     rpe: Mapped[float | None] = mapped_column(Float)
     duration_min: Mapped[int | None] = mapped_column(Integer)
     note: Mapped[str | None] = mapped_column(Text)
     idempotency_key: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    # B2-8/R-2A-09：mutable 面审计字段（幂等命中整单更新时刷新）
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime, default=_utcnow, onupdate=_utcnow)
 
 
 class Checkin(Base):
-    """每日打卡（训练/饮食/体重三合一入口）。同日重复 = 更新（幂等）。"""
+    """每日打卡（训练/饮食入口）。同日重复 = 更新（幂等）。
+
+    2A/D4：weight_kg 列已移除（体重统一走 body_records，迁移时 backfill）；
+    2A/B2-8：updated_at 记录最后一次修正时间。
+    """
     __tablename__ = "checkins"
     __table_args__ = (
         UniqueConstraint("user_id", "checkin_date", name="uq_checkin_user_date"),
@@ -137,9 +161,10 @@ class Checkin(Base):
     checkin_date: Mapped[date] = mapped_column(Date, nullable=False)
     workout_done: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     diet_followed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    weight_kg: Mapped[float | None] = mapped_column(Float)
     note: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime, default=_utcnow, onupdate=_utcnow)  # B2-8
 
 
 class ConversationSession(Base):
@@ -154,17 +179,42 @@ class ConversationSession(Base):
     summary: Mapped[str | None] = mapped_column(Text)
 
 
+class Exercise(Base):
+    """动作目录（2A/B2-1/D12/E1：全局只读共享目录，无 user_id 维度）。
+
+    - seed 只走迁移，运行期不提供公开写接口；
+    - id 为稳定 slug，与 knowledge/exercises/*.md 的 frontmatter exercise_id 对应。
+    """
+    __tablename__ = "exercises"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    name: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    pattern: Mapped[str] = mapped_column(String(32), nullable=False)
+    primary_muscles: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    equipment: Mapped[str] = mapped_column(String(32), nullable=False)
+    level: Mapped[str] = mapped_column(String(16), nullable=False)
+    contraindications: Mapped[list] = mapped_column(
+        JSON, nullable=False, default=list)
+    aliases: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    source_ref: Mapped[str | None] = mapped_column(String(128))
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=_utcnow, onupdate=_utcnow)
+
+
 class Message(Base):
-    """消息明细。"""
+    """消息明细。2A/B2-2：冗余 user_id（RLS 隔离键 + 审计直查维度）。"""
     __tablename__ = "messages"
     __table_args__ = (
         Index("ix_messages_session", "session_id", "created_at"),
+        Index("ix_messages_user_session", "user_id", "session_id", "created_at"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     session_id: Mapped[int] = mapped_column(
         ForeignKey("conversation_sessions.id", ondelete="CASCADE"),
         nullable=False)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False)  # B2-2
     role: Mapped[str] = mapped_column(String(16), nullable=False)  # user/assistant
     content: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
