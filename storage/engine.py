@@ -162,15 +162,46 @@ def init_db(url: str | None = None) -> Engine:
     return engine
 
 
+# ---------------------------------------------------------------------------
+# 每请求 RLS 注入（2B/R-2A-08）：API 层统一钩子
+# ---------------------------------------------------------------------------
+
+import contextvars
+
+# 请求级 RLS 用户上下文：API 依赖在请求边界 set/reset，session_scope
+# 建连时自动注入 set_config（仅 PostgreSQL 生效，SQLite no-op）。
+# contextvars 在 asyncio.to_thread / create_task 间正确传播，
+# 仓储层全程无感知（仍只传 factory）。
+_rls_user_var: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "app_rls_user", default=None)
+
+
+def rls_request_context(user_id: int) -> contextvars.Token:
+    """进入请求级 RLS 上下文；返回的 token 交由 reset_rls_request 复位。"""
+    return _rls_user_var.set(int(user_id))
+
+
+def reset_rls_request(token: contextvars.Token) -> None:
+    _rls_user_var.reset(token)
+
+
 @contextmanager
 def session_scope(url: str | None = None, factory: EngineFactory | None = None) -> Session:
     """短事务上下文：进入即开事务，退出提交；任何异常自动回滚。
 
     使用约束：单个 with 块只做紧凑的一组写操作，禁止长事务。
     优先使用显式 factory（测试/依赖注入）；否则按 url 取默认工厂。
+
+    2B/R-2A-08：请求级 RLS 上下文生效时（API 每请求钩子设置），
+    建连即注入 app.user_id——应用角色（非 owner、无 BYPASSRLS）下
+    所有经本上下文创建的事务自动满足 messages 策略，fail-closed
+    语义不变（未设置仍拒绝）。
     """
     f = factory or get_factory(url)
     session = f.sessionmaker()
+    rls_user = _rls_user_var.get()
+    if rls_user is not None:
+        set_rls_context(session, rls_user)  # PG 生效；SQLite no-op
     try:
         yield session
         session.commit()

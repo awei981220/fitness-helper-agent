@@ -15,8 +15,8 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 
 from sqlalchemy import (
-    JSON, Boolean, Date, DateTime, Float, ForeignKey, Integer, String, Text,
-    UniqueConstraint, Index, text,
+    JSON, Boolean, CheckConstraint, Date, DateTime, Float, ForeignKey, Integer,
+    String, Text, UniqueConstraint, Index, text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -42,6 +42,8 @@ class User(Base):
     consent_version: Mapped[str | None] = mapped_column(String(16))  # B2-5
     consent_at: Mapped[datetime | None] = mapped_column(DateTime)     # B2-5
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    # 2B/B2-7：账号软删标记（软删 → 30 天后硬删，期间可撤销）
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
 class UserProfile(Base):
@@ -97,6 +99,9 @@ class WorkoutPlan(Base):
               postgresql_where=text("status = 'active'")),
         # B1-3：plan_version 每用户唯一（并发 max+1 的兜底约束）
         Index("uq_plans_user_version", "user_id", "plan_version", unique=True),
+        # 2B/B2-9 item 4：状态枚举白名单落库约束（存量数据已核对符合）
+        CheckConstraint("status IN ('active', 'completed', 'archived')",
+                        name="ck_plans_status"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -207,6 +212,8 @@ class Message(Base):
     __table_args__ = (
         Index("ix_messages_session", "session_id", "created_at"),
         Index("ix_messages_user_session", "user_id", "session_id", "created_at"),
+        # 2B/B2-9 item 4：消息角色白名单落库约束
+        CheckConstraint("role IN ('user', 'assistant')", name="ck_messages_role"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -221,10 +228,15 @@ class Message(Base):
 
 
 class MemoryEntry(Base):
-    """长期记忆条目（可作废留痕，不物理删除）。"""
+    """长期记忆条目（可作废留痕；2B/B2-4：可墓碑删除，均不物理删除）。"""
     __tablename__ = "memory_entries"
     __table_args__ = (
         Index("ix_memory_user_kind", "user_id", "kind"),
+        # 2B/B2-9 item 4：kind/source 枚举白名单落库约束（存量数据已核对符合）
+        CheckConstraint("kind IN ('profile', 'fact', 'preference')",
+                        name="ck_memory_kind"),
+        CheckConstraint("source IN ('tools', 'agent', 'user')",
+                        name="ck_memory_source"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -241,3 +253,82 @@ class MemoryEntry(Base):
         DateTime, default=_utcnow, onupdate=_utcnow)
     superseded_by: Mapped[int | None] = mapped_column(
         ForeignKey("memory_entries.id"))
+    # 2B/B2-4：墓碑列——删除时 content 置空、行与 superseded_by 链保留（可审计）
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime)
+    deleted_by: Mapped[str | None] = mapped_column(String(16))  # user/agent/system
+
+
+class SafetyAssessment(Base):
+    """健康红线评估记录（2B/B2-3）：评估落库，生成计划前硬查询。
+
+    profile_version 绑定评估时档案行的 revision（UserProfile 的
+    schema_version 列——逐次 +1 的行版本，非载荷契约版本；
+    R-2B-05）。档案任何变更都会使行版本 +1，生成计划前比对该
+    revision：不一致即视为"档案变更后旧评估失效"，须重新评估。
+    """
+    __tablename__ = "safety_assessments"
+    __table_args__ = (
+        Index("ix_safety_user_assessed", "user_id", "assessed_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    assessed_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    blocked: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    reasons_json: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    profile_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    source: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="agent")  # agent/intake/api
+
+
+class RefreshToken(Base):
+    """refresh 令牌持久化（2B/B2-7）：轮换滑动续期、重用检测、吊销。
+
+    存 token 的 SHA-256（令牌本体只出现在 Cookie/响应中，不落库）；
+    revoked_at 非空即吊销；replaced_by 指向轮换后的新行（留痕链）。
+    """
+    __tablename__ = "refresh_tokens"
+    __table_args__ = (
+        Index("ix_refresh_user", "user_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True,
+                                            nullable=False)
+    issued_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime)
+    replaced_by: Mapped[int | None] = mapped_column(
+        ForeignKey("refresh_tokens.id"))
+    user_agent: Mapped[str | None] = mapped_column(String(128))
+
+
+class RevokedToken(Base):
+    """access 令牌吊销表（2B/B2-7）：按 jti 黑名单，过期后可清理。"""
+    __tablename__ = "revoked_tokens"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    jti: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    token_type: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="access")  # access
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class PasswordReset(Base):
+    """找回密码一次性令牌（2B/B2-7）：存 SHA-256，使用后 used_at 作废。"""
+    __tablename__ = "password_resets"
+    __table_args__ = (
+        Index("ix_pwd_reset_user", "user_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True,
+                                            nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)

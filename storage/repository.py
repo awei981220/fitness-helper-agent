@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from storage.engine import EngineFactory, session_scope
@@ -40,7 +40,8 @@ from storage.errors import (
 )
 from storage.models import (
     BodyRecord, Checkin, ConversationSession, Exercise, MemoryEntry, Message,
-    User, UserProfile, WorkoutLog, WorkoutPlan, _utcnow,
+    PasswordReset, RefreshToken, RevokedToken, SafetyAssessment, User,
+    UserProfile, WorkoutLog, WorkoutPlan, _utcnow,
 )
 
 _UNSET = object()  # B1-1：区分"未传"与"显式传 None"的哨兵
@@ -125,15 +126,21 @@ class UserPublic:
     consent_version: str | None
     consent_at: datetime | None
     created_at: datetime
+    deleted_at: datetime | None = None  # 2B/B2-7：软删状态（认证层据此拒绝）
 
 
 @dataclass(frozen=True)
 class UserAuthDTO:
-    """认证专用 DTO（B1-7）：含 password_hash，仅 auth 层使用，禁止外泄。"""
+    """认证专用 DTO（B1-7）：含 password_hash，仅 auth 层使用，禁止外泄。
+
+    2B/B2-7：含 deleted_at——软删用户禁止登录（认证层据此拒绝，
+    不暴露软删状态细节）。
+    """
     id: int
     username: str
     password_hash: str
     created_at: datetime
+    deleted_at: datetime | None = None
 
 
 def create_user(username: str, password_hash: str,
@@ -177,7 +184,8 @@ def get_user_by_username(username: str,
             return None
         return UserAuthDTO(id=u.id, username=u.username,
                            password_hash=u.password_hash,
-                           created_at=u.created_at)
+                           created_at=u.created_at,
+                           deleted_at=u.deleted_at)
 
 
 def get_user(user_id: int, factory: EngineFactory | None = None
@@ -189,7 +197,8 @@ def get_user(user_id: int, factory: EngineFactory | None = None
             return None
         return UserPublic(id=u.id, username=u.username, timezone=u.timezone,
                           consent_version=u.consent_version,
-                          consent_at=u.consent_at, created_at=u.created_at)
+                          consent_at=u.consent_at, created_at=u.created_at,
+                          deleted_at=u.deleted_at)
 
 
 # ---------------------------------------------------------------------------
@@ -265,6 +274,21 @@ def get_current_profile(user_id: int,
         return row.profile_json if row else None
 
 
+def get_current_profile_revision(user_id: int,
+                                 factory: EngineFactory | None = None
+                                 ) -> int | None:
+    """当前档案行的 revision（UserProfile.schema_version，逐次 +1 的行
+    版本）。红线评估记录与断言均绑定该 revision（R-2B-05：档案变更后旧
+    评估失效，须重新评估）；无档案返回 None。"""
+    with session_scope(factory=factory) as s:
+        row = s.execute(
+            select(UserProfile)
+            .where(UserProfile.user_id == user_id, UserProfile.is_current.is_(True))
+            .order_by(UserProfile.id.desc())
+        ).scalars().first()
+        return row.schema_version if row else None
+
+
 def list_profile_history(user_id: int,
                          factory: EngineFactory | None = None) -> list[dict]:
     with session_scope(factory=factory) as s:
@@ -276,6 +300,22 @@ def list_profile_history(user_id: int,
         return [{"version": r.schema_version, "is_current": r.is_current,
                  "created_at": r.created_at, "profile": r.profile_json}
                 for r in rows]
+
+
+def deactivate_current_profile(user_id: int,
+                               factory: EngineFactory | None = None) -> bool:
+    """将当前档案版本标记为非当前（R-2B-33 余项：重置采集入口）。
+
+    不物理删除（档案历史留痕可审计）；返回是否有行被翻转。
+    翻转后 get_current_profile 返回 None，采集从第一问重新开始。
+    """
+    with session_scope(factory=factory) as s:
+        result = s.execute(
+            update(UserProfile)
+            .where(UserProfile.user_id == user_id,
+                   UserProfile.is_current.is_(True))
+            .values(is_current=False))
+        return (result.rowcount or 0) > 0
 
 
 # ---------------------------------------------------------------------------
@@ -736,9 +776,19 @@ def _owned_session(s, session_id: int, user_id: int) -> ConversationSession:
     return sess
 
 
+# 2B/B2-9 item 4：枚举白名单（与迁移 CHECK 约束同集；Python 侧前置校验，
+# 双引擎行为一致，非法值响亮失败不落到库）
+VALID_MESSAGE_ROLES = ("user", "assistant")
+VALID_MEMORY_KINDS = ("profile", "fact", "preference")
+VALID_MEMORY_SOURCES = ("tools", "agent", "user")
+
+
 def append_message(session_id: int, user_id: int, role: str,
                    content: str,
                    factory: EngineFactory | None = None) -> int:
+    if role not in VALID_MESSAGE_ROLES:
+        raise DomainError(
+            f"消息角色必须是 {VALID_MESSAGE_ROLES} 之一，实际: {role!r}")
     with session_scope(factory=factory) as s:
         sess = _owned_session(s, session_id, user_id)
         # B2-2：user_id 随消息落库（RLS 隔离键 + 审计直查维度），
@@ -751,13 +801,22 @@ def append_message(session_id: int, user_id: int, role: str,
 
 
 def list_messages(session_id: int, user_id: int,
+                  include_meta: bool = False,
                   factory: EngineFactory | None = None) -> list[dict]:
+    """列出会话消息（按时间 + 主键排序，避免同秒歧义）。
+
+    include_meta=True 时附带 created_at/id——2B/B2-6 上下文归档
+    （归档边界取保留窗口最早一条消息的时间）需要。
+    """
     with session_scope(factory=factory) as s:
         _owned_session(s, session_id, user_id)
         rows = s.execute(
             select(Message)
             .where(Message.session_id == session_id)
             .order_by(Message.created_at, Message.id)).scalars().all()
+        if include_meta:
+            return [{"role": r.role, "content": r.content,
+                     "created_at": r.created_at, "id": r.id} for r in rows]
         return [{"role": r.role, "content": r.content} for r in rows]
 
 
@@ -779,6 +838,12 @@ def list_user_sessions(user_id: int,
 def add_memory_entry(user_id: int, kind: str, content: str,
                      source: str = "agent", confidence: float = 1.0,
                      factory: EngineFactory | None = None) -> int:
+    if kind not in VALID_MEMORY_KINDS:
+        raise DomainError(
+            f"记忆类型必须是 {VALID_MEMORY_KINDS} 之一，实际: {kind!r}")
+    if source not in VALID_MEMORY_SOURCES:
+        raise DomainError(
+            f"记忆来源必须是 {VALID_MEMORY_SOURCES} 之一，实际: {source!r}")
     with session_scope(factory=factory) as s:
         row = MemoryEntry(user_id=user_id, kind=kind, content=content,
                           source=source, confidence=confidence)
@@ -789,7 +854,15 @@ def add_memory_entry(user_id: int, kind: str, content: str,
 
 def list_memory_entries(user_id: int, kind: str | None = None,
                         include_superseded: bool = False,
+                        include_deleted: bool = False,
                         factory: EngineFactory | None = None) -> list[dict]:
+    """列出长期记忆条目。
+
+    - 默认排除已作废（superseded_by 非空）与已删除（2B/B2-4 墓碑，
+      deleted_at 非空）条目——recall/snapshot/列表默认不可见，仅审计
+      时经 include_* 显式开启；
+    - 墓碑行 content 已置空，superseded_by 链保留（留痕可审计）。
+    """
     with session_scope(factory=factory) as s:
         q = select(MemoryEntry).where(MemoryEntry.user_id == user_id)
         if kind:
@@ -797,10 +870,13 @@ def list_memory_entries(user_id: int, kind: str | None = None,
         if not include_superseded:
             # superseded_by IS NULL 表示仍有效；被作废的条目通过 superseded_by 链可溯
             q = q.where(MemoryEntry.superseded_by.is_(None))
+        if not include_deleted:
+            q = q.where(MemoryEntry.deleted_at.is_(None))
         rows = s.execute(q.order_by(MemoryEntry.id.desc())).scalars().all()  # 主键排序，避免同秒歧义
         return [{"id": r.id, "kind": r.kind, "content": r.content,
                  "source": r.source, "confidence": r.confidence,
                  "superseded_by": r.superseded_by,
+                 "deleted_at": r.deleted_at, "deleted_by": r.deleted_by,
                  "updated_at": r.updated_at} for r in rows]
 
 
@@ -836,3 +912,406 @@ def supersede_memory(user_id: int, old_entry_id: int, new_content: str,
         if res.rowcount == 0:
             raise ConflictError("并发作废冲突，请重试")
         return new.id
+
+
+
+# ---------------------------------------------------------------------------
+# 2B/B2-4：记忆墓碑删除（行保留可审计，recall/snapshot/list 默认不可见）
+# ---------------------------------------------------------------------------
+
+def delete_memory(user_id: int, entry_id: int, deleted_by: str = "user",
+                  factory: EngineFactory | None = None) -> None:
+    """墓碑删除长期记忆条目：content 置空、行与 superseded_by 链保留。
+
+    - 不存在或属于他人 → NotFoundError（同文案，防枚举，B1-2 同款）；
+    - 已删除 → ConflictError（响亮失败，不假幂等绿灯）；
+    - 已作废（superseded_by 非空）的条目不可删除——留痕链必须完整，
+      作废链上的条目随账号级删除（B2-7 硬删 CASCADE）一并清理。
+    """
+    if deleted_by not in ("user", "agent", "system"):
+        raise DomainError(
+            f"deleted_by 必须是 user/agent/system，实际: {deleted_by!r}")
+    with session_scope(factory=factory) as s:
+        row = s.execute(
+            select(MemoryEntry)
+            .where(MemoryEntry.id == entry_id, MemoryEntry.user_id == user_id)
+            .with_for_update()).scalar_one_or_none()
+        if row is None:
+            raise NotFoundError("记忆条目不存在")
+        if row.deleted_at is not None:
+            raise ConflictError("该记忆已被删除")
+        if row.superseded_by is not None:
+            raise ConflictError("已作废的记忆条目不可删除（留痕链须完整）")
+        row.content = ""
+        row.deleted_at = _utcnow()
+        row.deleted_by = deleted_by
+
+
+# ---------------------------------------------------------------------------
+# 2B/B2-6：会话上下文归档（超 token 预算时确定性摘录写入 summary/ended_at）
+# ---------------------------------------------------------------------------
+
+def archive_session_summary(session_id: int, user_id: int, summary: str,
+                            ended_at: datetime,
+                            factory: EngineFactory | None = None) -> None:
+    """写入会话归档摘要与归档边界（B2-6）。
+
+    ended_at 语义 = 归档边界（保留窗口最早一条消息的时间），非会话终止；
+    归属校验同 _owned_session（B1-2）。
+    """
+    with session_scope(factory=factory) as s:
+        sess = _owned_session(s, session_id, user_id)
+        sess.summary = summary
+        sess.ended_at = ended_at
+
+
+def get_session_summary(session_id: int, user_id: int,
+                        factory: EngineFactory | None = None) -> str | None:
+    """读取会话归档摘要（B2-6 上下文注入用；无摘要返回 None）。
+
+    归属校验同 _owned_session（B1-2）。
+    """
+    with session_scope(factory=factory) as s:
+        sess = _owned_session(s, session_id, user_id)
+        return sess.summary
+
+
+# ---------------------------------------------------------------------------
+# 2B/B2-3：安全红线评估落库（生成计划前硬查询）
+# ---------------------------------------------------------------------------
+
+def record_safety_assessment(user_id: int, blocked: bool, reasons: list,
+                             profile_version: int, source: str = "agent",
+                             factory: EngineFactory | None = None) -> int:
+    """记录一次健康红线评估结果（B2-3 item 3）。
+
+    blocked/reasons/profile_version 一并落库；生成计划前硬查询最近一条
+    评估，blocked 或档案版本过期（profile_version 与当前档案不符）
+    均拒绝生成。
+    """
+    with session_scope(factory=factory) as s:
+        if s.get(User, user_id) is None:
+            raise DomainError(f"用户 {user_id} 不存在，写入被拒绝")
+        row = SafetyAssessment(user_id=user_id, blocked=blocked,
+                               reasons_json=list(reasons),
+                               profile_version=profile_version, source=source)
+        s.add(row)
+        s.flush()
+        return row.id
+
+
+def get_latest_safety_assessment(user_id: int,
+                                 factory: EngineFactory | None = None
+                                 ) -> dict | None:
+    """取该用户最近一条红线评估（生成计划前的硬查询入口，B2-3 item 3）。"""
+    with session_scope(factory=factory) as s:
+        row = s.execute(
+            select(SafetyAssessment)
+            .where(SafetyAssessment.user_id == user_id)
+            .order_by(SafetyAssessment.id.desc())).scalars().first()
+        if row is None:
+            return None
+        return {"id": row.id, "assessed_at": row.assessed_at,
+                "blocked": row.blocked, "reasons": list(row.reasons_json),
+                "profile_version": row.profile_version, "source": row.source}
+
+
+# ---------------------------------------------------------------------------
+# 2B/B2-7：账号数据权利（软删 → 30 天 → 硬删 CASCADE；期间可撤销）
+# ---------------------------------------------------------------------------
+
+SOFT_DELETE_GRACE_DAYS = 30
+
+
+def soft_delete_user(user_id: int,
+                     factory: EngineFactory | None = None) -> None:
+    """账号软删：打 deleted_at 标记，禁止登录（B2-7 item 4）。
+
+    重复软删为 no-op（幂等，API 重试安全）；墓碑记忆不替代账号删除。
+    """
+    with session_scope(factory=factory) as s:
+        user = s.get(User, user_id)
+        if user is None:
+            raise DomainError(f"用户 {user_id} 不存在")
+        if user.deleted_at is None:
+            user.deleted_at = _utcnow()
+
+
+def restore_user(user_id: int, factory: EngineFactory | None = None,
+                  now: datetime | None = None) -> None:
+    """撤销账号删除（软删 30 天宽限期内，B2-7 item 4）。
+
+    宽限期外（含已到期待 purge）抛 ConflictError（API 409），防止软删
+    31 天后仍可通过 restore 复活账号。
+    """
+    now = now or _utcnow()
+    with session_scope(factory=factory) as s:
+        user = s.get(User, user_id)
+        if user is None:
+            raise DomainError(f"用户 {user_id} 不存在")
+        if user.deleted_at is not None and \
+                now > user.deleted_at + timedelta(days=SOFT_DELETE_GRACE_DAYS):
+            raise ConflictError("删除宽限期已过，账号无法撤销")
+        user.deleted_at = None
+
+
+def purge_due_deletions(now: datetime | None = None,
+                        factory: EngineFactory | None = None) -> int:
+    """硬删到期软删用户（B2-7 item 4：软删满 30 天 → CASCADE 硬删）。
+
+    返回硬删用户数。调度由部署侧负责（定时任务挂接点），本函数可
+    反复安全调用；now 缺省取库内统一时间基准，测试可显式注入。
+    """
+    now = now or _utcnow()
+    with session_scope(factory=factory) as s:
+        rows = s.execute(
+            select(User).where(User.deleted_at.is_not(None),
+                               User.deleted_at <= now
+                               - timedelta(days=SOFT_DELETE_GRACE_DAYS))
+        ).scalars().all()
+        for user in rows:
+            s.delete(user)  # FK ondelete=CASCADE 清理全部业务数据
+        return len(rows)
+
+
+def _list_safety_assessments(user_id: int,
+                             factory: EngineFactory | None = None
+                             ) -> list[dict]:
+    with session_scope(factory=factory) as s:
+        rows = s.execute(
+            select(SafetyAssessment)
+            .where(SafetyAssessment.user_id == user_id)
+            .order_by(SafetyAssessment.id)).scalars().all()
+        return [{"assessed_at": r.assessed_at, "blocked": r.blocked,
+                 "reasons": list(r.reasons_json),
+                 "profile_version": r.profile_version, "source": r.source}
+                for r in rows]
+
+
+def list_all_plans(user_id: int,
+                    factory: EngineFactory | None = None) -> list[dict]:
+    """全部计划版本（导出用；读取侧不经 upcast，保留原始载荷）。"""
+    with session_scope(factory=factory) as s:
+        rows = s.execute(
+            select(WorkoutPlan).where(WorkoutPlan.user_id == user_id)
+            .order_by(WorkoutPlan.plan_version)).scalars().all()
+        return [{"plan_version": r.plan_version, "status": r.status,
+                 "schema_version": r.schema_version,
+                 "created_at": r.created_at, "plan": r.plan_json}
+                for r in rows]
+
+
+def _list_workout_logs(user_id: int,
+                       factory: EngineFactory | None = None) -> list[dict]:
+    with session_scope(factory=factory) as s:
+        rows = s.execute(
+            select(WorkoutLog).where(WorkoutLog.user_id == user_id)
+            .order_by(WorkoutLog.session_date, WorkoutLog.id)
+        ).scalars().all()
+        return [{"session_date": r.session_date,
+                 "exercise_name": r.exercise_name,
+                 "exercise_id": r.exercise_id, "slot_id": r.slot_id,
+                 "sets": list(r.sets_json or []), "rpe": r.rpe,
+                 "duration_min": r.duration_min, "note": r.note,
+                 "idempotency_key": r.idempotency_key,
+                 "created_at": r.created_at, "updated_at": r.updated_at}
+                for r in rows]
+
+
+def _list_messages_by_session(user_id: int,
+                              factory: EngineFactory | None = None
+                              ) -> dict[int, list[dict]]:
+    """一次性取该用户全部消息并按会话分组（R-2B-34：导出消除 N+1）。
+
+    每组内保持 (created_at, id) 排序，与 list_messages 口径一致；
+    无消息的会话不在返回字典中（调用方按 .get 处理）。
+    """
+    with session_scope(factory=factory) as s:
+        rows = s.execute(
+            select(Message)
+            .where(Message.user_id == user_id)
+            .order_by(Message.session_id, Message.created_at, Message.id)
+        ).scalars().all()
+    grouped: dict[int, list[dict]] = {}
+    for r in rows:
+        grouped.setdefault(r.session_id, []).append(
+            {"role": r.role, "content": r.content, "created_at": r.created_at})
+    return grouped
+
+
+def export_user_data(user_id: int,
+                     factory: EngineFactory | None = None) -> dict:
+    """导出该用户的全部个人数据（B2-7 item 4：数据可携带权，JSON 形态）。
+
+    覆盖资源集全部域：账户/档案/身体记录/计划/打卡/日志/会话/记忆/
+    红线评估（safety 含评估结论与原因，属个人健康数据一并导出）。
+    """
+    sessions = list_user_sessions(user_id, factory=factory)
+    messages_by_session = _list_messages_by_session(user_id, factory=factory)
+    return {
+        "user": get_user(user_id, factory=factory),
+        "profile_history": list_profile_history(user_id, factory=factory),
+        "body_records": list_body_records(user_id, factory=factory),
+        "plans": list_all_plans(user_id, factory),
+        "workout_logs": _list_workout_logs(user_id, factory),
+        "checkins": list_checkins(user_id, factory=factory),
+        "sessions": sessions,
+        "messages": [
+            {"session_id": s["session_id"],
+             "items": messages_by_session.get(s["session_id"], [])}
+            for s in sessions],
+        "memories": list_memory_entries(user_id, include_superseded=True,
+                                        include_deleted=True, factory=factory),
+        "safety_assessments": _list_safety_assessments(user_id, factory),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2B/B2-7：令牌生命周期（refresh 轮换/重用检测/吊销；access jti 吊销）
+# ---------------------------------------------------------------------------
+
+def create_refresh_token(user_id: int, token_hash: str, expires_at: datetime,
+                         user_agent: str | None = None,
+                         factory: EngineFactory | None = None) -> int:
+    with session_scope(factory=factory) as s:
+        row = RefreshToken(user_id=user_id, token_hash=token_hash,
+                           expires_at=expires_at, user_agent=user_agent)
+        s.add(row)
+        s.flush()
+        return row.id
+
+
+def get_refresh_token(token_hash: str,
+                      factory: EngineFactory | None = None) -> dict | None:
+    """按 hash 查 refresh 行（认证轮换流程用）。"""
+    with session_scope(factory=factory) as s:
+        r = s.execute(
+            select(RefreshToken)
+            .where(RefreshToken.token_hash == token_hash)).scalars().first()
+        if r is None:
+            return None
+        return {"id": r.id, "user_id": r.user_id, "issued_at": r.issued_at,
+                "expires_at": r.expires_at, "revoked_at": r.revoked_at,
+                "replaced_by": r.replaced_by}
+
+
+def revoke_refresh_token(token_hash: str, now: datetime | None = None,
+                         factory: EngineFactory | None = None) -> bool:
+    """吊销 refresh 行；返回是否有行被吊销。"""
+    now = now or _utcnow()
+    with session_scope(factory=factory) as s:
+        r = s.execute(
+            select(RefreshToken)
+            .where(RefreshToken.token_hash == token_hash)).scalars().first()
+        if r is None:
+            return False
+        if r.revoked_at is None:
+            r.revoked_at = now
+        return True
+
+
+def revoke_all_user_refresh_tokens(user_id: int, now: datetime | None = None,
+                                   factory: EngineFactory | None = None
+                                   ) -> int:
+    """重用检测触发时吊销该用户全部 refresh（令牌族失效，B2-7 item 1）。"""
+    now = now or _utcnow()
+    with session_scope(factory=factory) as s:
+        rows = s.execute(
+            select(RefreshToken)
+            .where(RefreshToken.user_id == user_id,
+                   RefreshToken.revoked_at.is_(None))).scalars().all()
+        for r in rows:
+            r.revoked_at = now
+        return len(rows)
+
+
+def rotate_refresh_token(old_hash: str, new_hash: str,
+                         new_expires_at: datetime,
+                         now: datetime | None = None,
+                         factory: EngineFactory | None = None) -> int:
+    """refresh 轮换：旧行标吊销并指向新行（留痕链），插入新行。
+
+    返回新行 id；旧行已吊销抛 ConflictError（重用检测由调用方
+    据 revoked_at + replaced_by 判定，见 api/security.py）。
+    """
+    now = now or _utcnow()
+    with session_scope(factory=factory) as s:
+        old = s.execute(
+            select(RefreshToken)
+            .where(RefreshToken.token_hash == old_hash)
+            .with_for_update()).scalars().first()
+        if old is None:
+            raise DomainError("refresh 令牌不存在")
+        if old.revoked_at is not None:
+            raise ConflictError("refresh 令牌已吊销（可能为重放）")
+        row = RefreshToken(user_id=old.user_id, token_hash=new_hash,
+                           issued_at=now, expires_at=new_expires_at)
+        s.add(row)
+        s.flush()
+        old.revoked_at = now
+        old.replaced_by = row.id
+        return row.id
+
+
+def revoke_access_token(jti: str, expires_at: datetime,
+                        factory: EngineFactory | None = None) -> None:
+    """access 令牌吊销（jti 黑名单，B2-7 item 1）；幂等。
+
+    R-2B-31：吊销事件顺带清扫已过期行——jti 黑名单只需覆盖令牌剩余
+    有效期，过期行再无判定意义；随写路径清理，无需独立调度器。
+    """
+    with session_scope(factory=factory) as s:
+        s.execute(delete(RevokedToken).where(RevokedToken.expires_at
+                                             < _utcnow()))
+        r = s.execute(
+            select(RevokedToken).where(RevokedToken.jti == jti)
+        ).scalars().first()
+        if r is None:
+            s.add(RevokedToken(jti=jti, expires_at=expires_at))
+
+
+def purge_expired_revoked_tokens(now: datetime | None = None,
+                                 factory: EngineFactory | None = None) -> int:
+    """清扫 revoked_tokens 中 expires_at 已过期的行（R-2B-31）。
+
+    返回删除行数；由 revoke_access_token 随事件触发，也可显式调用。
+    """
+    now = now or _utcnow()
+    with session_scope(factory=factory) as s:
+        result = s.execute(delete(RevokedToken).where(
+            RevokedToken.expires_at < now))
+        return result.rowcount or 0
+
+
+def is_access_token_revoked(jti: str,
+                            factory: EngineFactory | None = None) -> bool:
+    with session_scope(factory=factory) as s:
+        return s.execute(
+            select(RevokedToken).where(RevokedToken.jti == jti)
+        ).scalars().first() is not None
+
+
+def create_password_reset(user_id: int, token_hash: str, expires_at: datetime,
+                          factory: EngineFactory | None = None) -> int:
+    with session_scope(factory=factory) as s:
+        row = PasswordReset(user_id=user_id, token_hash=token_hash,
+                            expires_at=expires_at)
+        s.add(row)
+        s.flush()
+        return row.id
+
+
+def consume_password_reset(token_hash: str, now: datetime | None = None,
+                           factory: EngineFactory | None = None
+                           ) -> int | None:
+    """消费找回密码令牌：有效则标记 used_at 并返回 user_id，否则 None。"""
+    now = now or _utcnow()
+    with session_scope(factory=factory) as s:
+        row = s.execute(
+            select(PasswordReset)
+            .where(PasswordReset.token_hash == token_hash)
+            .with_for_update()).scalars().first()
+        if row is None or row.used_at is not None or row.expires_at < now:
+            return None
+        row.used_at = now
+        return row.user_id

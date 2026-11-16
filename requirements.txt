@@ -8,8 +8,10 @@ psycopg[binary]>=3.3,<4.0 # PostgreSQL 驱动（生产引擎 + 双引擎测试�
 
 # —— 阶段 2 起追加 ——
 pydantic>=2.7,<3.0        # 领域契约 Schema（2A/B2-1：Plan/NutritionPlan/MealLog/Exercise）
-# langchain-core>=0.3
-# langchain>=0.3
-# langchain-openai>=0.2
-# fastapi>=0.110
-# uvicorn[standard]>=0.29
+
+# 2B/B2-7 HTTP API（Z1：不引入 langchain，LLM 经自研 LLMPort 协议接入）
+fastapi>=0.163,<1.0       # HTTP API 框架（资源集 + auth + SSE）
+uvicorn[standard]>=0.54,<1.0  # ASGI 服务器（部署侧启动入口）
+PyJWT>=2.10,<3.0         # access/refresh 令牌签发与校验
+argon2-cffi>=23.1,<26.0  # Argon2id 口令散列
+httpx>=0.28,<1.0         # TestClient 依赖（API 层测试）
