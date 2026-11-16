@@ -33,7 +33,7 @@ import sys
 import threading
 import time
 import unittest
-from datetime import date
+from datetime import date, timedelta
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -102,7 +102,7 @@ def _mp_upsert(args):
                            wraps=repo._retry_update_after_unique_conflict
                            ) as retry_spy:
         try:
-            repo.upsert_checkin(uid, date(2026, 11, 12), True, True,
+            repo.upsert_checkin(uid, date.today(), True, True,
                                 note=f"mp-{i}", factory=_worker_factory)
             return (os.getpid(), retry_spy.call_count, None)
         except Exception as e:  # noqa: BLE001 —— 跨进程回传错误描述
@@ -163,7 +163,7 @@ def _mp_add_log_key(args):
     i, uid, key = args
     try:
         lid = repo.add_workout_log(
-            uid, date(2026, 11, 12), "深蹲", sets=[{"reps": 5 + i}],
+            uid, date.today(), "深蹲", sets=[{"reps": 5 + i}],
             note=f"mp-{i}", idempotency_key=key, factory=_worker_factory)
         return (os.getpid(), lid, None)
     except Exception as e:  # noqa: BLE001
@@ -264,7 +264,8 @@ class TestPgMigration(PostgresTestBase):
         tables = set(inspect(engine).get_table_names())
         expected = {"users", "user_profiles", "body_records", "workout_plans",
                     "workout_logs", "checkins", "conversation_sessions",
-                    "messages", "memory_entries", "alembic_version"}
+                    "messages", "memory_entries", "exercises",
+                    "alembic_version"}
         self.assertTrue(expected.issubset(tables), f"缺表: {expected - tables}")
         engine.dispose()
 
@@ -347,7 +348,7 @@ class TestPgUpsertRace(PostgresTestBase):
         朴素实现（不重试）会直接上抛 IntegrityError 使本用例失败。
         """
         uid = self.make_user()
-        d = date(2026, 11, 12)
+        d = date.today()
         blocker = self.factory.sessionmaker()  # 占用者：持有未提交的首写
         blocker.add(Checkin(user_id=uid, checkin_date=d, workout_done=True,
                             diet_followed=True))
@@ -391,7 +392,7 @@ class TestPgUpsertRace(PostgresTestBase):
 
     def test_body_record_concurrent_first_write(self):
         uid = self.make_user()
-        d = date(2026, 11, 12)
+        d = date.today()
         self.run_threads(lambda i: repo.upsert_body_record(
             uid, d, weight_kg=round(70.0 - i * 0.1, 1), factory=self.factory))
         rows = repo.list_body_records(uid, factory=self.factory)
@@ -406,7 +407,7 @@ class TestPgMultiprocessRace(PostgresTestBase):
     def test_mp_first_write_converges_to_one_row(self):
         from concurrent.futures import ProcessPoolExecutor
         uid = self.make_user()
-        d = date(2026, 11, 12)
+        d = date.today()
         # 确定性竞争（R-1A-25）：父进程占用者先插入未提交首写，子进程 INSERT 全部
         # 阻塞；提交后落入唯一冲突重试——重试计数断言因此确定而非概率性
         blocker = self.factory.sessionmaker()
@@ -517,8 +518,8 @@ class TestPg1BMigration(PostgresTestBase):
             c.rollback()
             with self.assertRaises(psycopg.errors.UniqueViolation):
                 c.execute("INSERT INTO workout_plans (user_id, plan_json,"
-                          " plan_version, status, created_at)"
-                          " VALUES (1, '{}', 1, 'active',"
+                          " plan_version, status, schema_version, created_at)"
+                          " VALUES (1, '{}', 1, 'active', 1,"
                           " '2026-11-12 00:00:00')")
                 c.commit()
             c.rollback()
@@ -533,21 +534,30 @@ class TestPg1BMigration(PostgresTestBase):
         self.assertEqual([p[2] for p in plans if p[1] == 2], [1])
 
     def test_1b_downgrade_restores_shape(self):
+        """2A 后 head 的前一版不再是 1B：回滚须直达 baseline 且 1B/2A
+        对象（幂等键列、唯一索引、messages.user_id、exercises 表）均撤销。"""
         from alembic import command
         def action():
             command.upgrade(_alembic_cfg(), "head")
-            command.downgrade(_alembic_cfg(), "-1")
+            command.downgrade(_alembic_cfg(), "4d821b2af0c9")
         _run_with_db_url(action)
         from sqlalchemy import create_engine, inspect
         engine = create_engine(TEST_POSTGRES_URL)
         insp = inspect(engine)
         cols = [c["name"] for c in insp.get_columns("workout_logs")]
         self.assertNotIn("idempotency_key", cols)
+        self.assertNotIn("exercise_id", cols)
+        self.assertNotIn("slot_id", cols)      # 2A/R-2A-02 成对回滚
+        self.assertNotIn("updated_at", cols)   # 2A/R-2A-09 成对回滚
+        self.assertNotIn("user_id", [c["name"]
+                                     for c in insp.get_columns("messages")])
+        self.assertNotIn("exercises", insp.get_table_names())
         names = {i["name"] for t in
                  ("user_profiles", "workout_plans", "workout_logs", "messages")
                  for i in insp.get_indexes(t)}
         self.assertIn("ix_workout_logs_user_id", names)
         self.assertIn("ix_messages_session_id", names)
+        self.assertNotIn("ix_messages_user_session", names)
         self.assertFalse(any(n.startswith("uq_") for n in names))
         engine.dispose()
 
@@ -678,8 +688,9 @@ class TestPgCreatePlanRace(PostgresTestBase):
         self.assertEqual(len(winners), 1, "唯一 active 竞争必须恰好一个胜出")
         for e in errors:
             self.assertIsInstance(e, ConflictError, f"败者必须收 ConflictError: {e!r}")
+        # R-2A-01：读取侧经 upcast_plan，输出归一化带 schema_version=1
         self.assertEqual(repo.get_active_plan(uid, factory=self.factory),
-                         {"week": winners[0]})
+                         {"week": winners[0], "schema_version": 1})
         self.assertEqual(len(self._plan_versions(uid)), 1)
 
     def test_with_initial_plan_serializes_monotonic(self):
@@ -711,7 +722,7 @@ class TestPgWorkoutLogIdempotencyRace(PostgresTestBase):
 
     def test_concurrent_same_key_converges_to_one_row(self):
         uid = self.make_user()
-        d = date(2026, 11, 12)
+        d = date.today()
         self.run_threads(lambda i: repo.add_workout_log(
             uid, d, "深蹲", sets=[{"reps": 5 + i}], note=f"write-{i}",
             idempotency_key="race-key", factory=self.factory))
@@ -782,7 +793,7 @@ class TestPgMultiprocessRace1B(PostgresTestBase):
         from storage.models import WorkoutLog as _Log
         uid = self.make_user()
         blocker = self.factory.sessionmaker()
-        blocker.add(_Log(user_id=uid, session_date=date(2026, 11, 12),
+        blocker.add(_Log(user_id=uid, session_date=date.today(),
                          exercise_name="占位", sets_json=[],
                          idempotency_key="mp-key"))
         blocker.flush()
@@ -850,6 +861,236 @@ class TestPgMultiprocessRace1B(PostgresTestBase):
         history = repo.list_profile_history(uid, factory=self.factory)
         self.assertEqual(sorted(h["version"] for h in history), [1, 2])
         self.assertEqual(len([h for h in history if h["is_current"]]), 1)
+
+
+class TestPgRLS(PostgresTestBase):
+    """2A/B2-2：messages 表 RLS 策略在真实 Postgres 上生效（fail-closed）。
+
+    应用角色为非 owner 普通角色（无 BYPASSRLS），经
+    SELECT set_config('app.user_id', ...) 注入隔离键；superuser 连接
+    恒绕过 RLS，故现有用例不受影响。本类用例从空 schema 走 Alembic
+    建表（含 2A 策略），造数经 superuser 连接 + repository 接口。
+    """
+
+    ALEMBIC_MANAGED = True
+    ROLE = "app_rls_test"
+
+    def setUp(self):
+        super().setUp()
+        dbname = make_url(TEST_POSTGRES_URL).database
+        # 每个用例前重建角色（库级 CONNECT 授权不随 schema 清理，
+        # 须先 REVOKE 才能 DROP；角色不存在时静默跳过）
+        with psycopg.connect(PSYCOPG_URL, autocommit=True) as c:
+            try:
+                c.execute(f"REVOKE CONNECT ON DATABASE {dbname}"
+                          f" FROM {self.ROLE}")
+            except psycopg.errors.UndefinedObject:
+                pass
+            c.execute(f"DROP ROLE IF EXISTS {self.ROLE}")
+            c.execute(f"CREATE ROLE {self.ROLE} LOGIN PASSWORD 'rls-test'")
+            c.execute(f"GRANT CONNECT ON DATABASE {dbname} TO {self.ROLE}")
+            c.execute("GRANT USAGE ON SCHEMA public TO {0}".format(self.ROLE))
+
+    def _upgrade_and_grant(self):
+        """空 schema 走 Alembic 建表（含 2A RLS 策略）后向应用角色授权。
+
+        表级授权须在 upgrade 之后：基类 setUp 重置 schema 时表尚不存在。
+        """
+        from alembic import command
+        def action():
+            command.upgrade(_alembic_cfg(), "head")
+            with psycopg.connect(PSYCOPG_URL, autocommit=True) as c:
+                for tbl in ("conversation_sessions", "messages"):
+                    c.execute(f"GRANT SELECT, INSERT, UPDATE, DELETE"
+                              f" ON {tbl} TO {self.ROLE}")
+                c.execute(f"GRANT USAGE ON ALL SEQUENCES IN SCHEMA public"
+                          f" TO {self.ROLE}")
+        _run_with_db_url(action)
+
+    def tearDown(self):
+        if PG_AVAILABLE:
+            dbname = make_url(TEST_POSTGRES_URL).database
+            with psycopg.connect(PSYCOPG_URL, autocommit=True) as c:
+                try:
+                    c.execute(f"REVOKE CONNECT ON DATABASE {dbname}"
+                              f" FROM {self.ROLE}")
+                    c.execute(f"REVOKE ALL PRIVILEGES ON SCHEMA public"
+                              f" FROM {self.ROLE}")
+                    c.execute(f"REVOKE ALL ON ALL TABLES IN SCHEMA public"
+                              f" FROM {self.ROLE}")
+                    c.execute(f"REVOKE ALL ON ALL SEQUENCES IN SCHEMA public"
+                              f" FROM {self.ROLE}")
+                except psycopg.errors.UndefinedObject:
+                    pass
+                c.execute(f"DROP ROLE IF EXISTS {self.ROLE}")
+        super().tearDown()
+
+    def _rls_connect(self, user_id: int):
+        """以应用角色连接并注入隔离键（模拟应用层每事务 set_config）。"""
+        c = psycopg.connect(PSYCOPG_URL.replace(
+            "postgres:postgres@", f"{self.ROLE}:rls-test@", 1))
+        c.execute("SELECT set_config('app.user_id', %s, true)",
+                  (str(user_id),))
+        return c
+
+    def _seed_two_users_with_messages(self):
+        """经 superuser + repository 造两个用户各一条消息。"""
+        uid1 = self.make_user("rls-a")
+        uid2 = self.make_user("rls-b")
+        sid1 = repo.create_session(uid1, factory=self.factory)
+        sid2 = repo.create_session(uid2, factory=self.factory)
+        repo.append_message(sid1, uid1, "user", "m-a",
+                           factory=self.factory)
+        repo.append_message(sid2, uid2, "user", "m-b",
+                           factory=self.factory)
+        return uid1, uid2
+
+    def test_select_isolated_to_own_user(self):
+        self._upgrade_and_grant()
+        uid1, uid2 = self._seed_two_users_with_messages()
+        with self._rls_connect(uid1) as c:
+            rows = c.execute("SELECT content FROM messages"
+                             " ORDER BY id").fetchall()
+        self.assertEqual([r[0] for r in rows], ["m-a"],
+                         "应用角色只能看到自己 user_id 的消息")
+
+    def test_insert_other_user_rejected_by_with_check(self):
+        self._upgrade_and_grant()
+        uid1, uid2 = self._seed_two_users_with_messages()
+        sid2 = repo.list_user_sessions(uid2,
+                                       factory=self.factory)[0]["session_id"]
+        with self._rls_connect(uid1) as c:
+            # WITH CHECK 拒绝 → 42501 InsufficientPrivilege（fail-closed）
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                c.execute("INSERT INTO messages (session_id, user_id, role,"
+                          " content) VALUES (%s, %s, 'user', 'cross')",
+                          (sid2, uid2))
+                c.commit()
+            c.rollback()
+
+    def test_update_delete_other_user_affects_zero_rows(self):
+        self._upgrade_and_grant()
+        uid1, uid2 = self._seed_two_users_with_messages()
+        with self._rls_connect(uid1) as c:
+            n_upd = c.execute("UPDATE messages SET content='tampered'"
+                              " WHERE user_id = %s", (uid2,)).rowcount
+            n_del = c.execute("DELETE FROM messages"
+                              " WHERE user_id = %s", (uid2,)).rowcount
+            c.commit()
+        self.assertEqual((n_upd, n_del), (0, 0),
+                         "USING 不可见 → 跨用户 UPDATE/DELETE 必须零行")
+
+    def test_storage_engine_injection_helper(self):
+        """R-2A-08：storage.engine.set_rls_context 为应用层唯一注入入口。
+
+        经 EngineFactory（应用角色连接串）+ SQLAlchemy 会话调用 helper，
+        RLS 策略即按注入键隔离——不依赖裸 psycopg。
+        """
+        from sqlalchemy import create_engine as _ce, text as _text
+        self._upgrade_and_grant()
+        uid1, uid2 = self._seed_two_users_with_messages()
+        app_url = TEST_POSTGRES_URL.replace(
+            "postgres:postgres@", f"{self.ROLE}:rls-test@", 1)
+        engine = _ce(app_url)
+        try:
+            with engine.connect() as conn:
+                from storage.engine import set_rls_context
+                set_rls_context(conn, uid1)
+                rows = conn.execute(_text(
+                    "SELECT content FROM messages ORDER BY id")).fetchall()
+                self.assertEqual([r[0] for r in rows], ["m-a"])
+        finally:
+            engine.dispose()
+
+    def test_unset_user_id_is_fail_closed(self):
+        self._upgrade_and_grant()
+        self._seed_two_users_with_messages()
+        c = psycopg.connect(PSYCOPG_URL.replace(
+            "postgres:postgres@", f"{self.ROLE}:rls-test@", 1))
+        try:
+            rows = c.execute("SELECT id FROM messages").fetchall()
+            self.assertEqual(rows, [],
+                             "未注入 app.user_id 时必须零可见（fail-closed）")
+        finally:
+            c.close()
+
+
+class TestPg2AMigration(PostgresTestBase):
+    """2A/R-2A-07：PG 侧脏旧库（1B 形状）升级的数据回填验证。
+
+    与 SQLite 侧 tests/test_migrations.py::Test2AMigration 成对，
+    重点验证方言分支：messages.user_id 回填、D4 打卡体重回填、
+    exercise_id 按 name/aliases 回填、plans schema_version 回填。
+    """
+
+    ALEMBIC_MANAGED = True
+
+    def _seed_1b_shaped(self):
+        """baseline 建旧结构 + 2A 之前的典型数据（psycopg 裸连）。"""
+        from alembic import command
+        _run_with_db_url(
+            lambda: command.upgrade(_alembic_cfg(), "4d821b2af0c9"))
+        with psycopg.connect(PSYCOPG_URL, autocommit=True) as c:
+            c.execute("INSERT INTO users (id, username, password_hash,"
+                      " created_at) VALUES (1, 'u1', 'h',"
+                      " '2026-11-01 00:00:00'), (2, 'u2', 'h',"
+                      " '2026-11-01 00:00:00')")
+            c.execute("INSERT INTO conversation_sessions (id, user_id,"
+                      " started_at) VALUES (10, 1, '2026-11-02 00:00:00'),"
+                      " (20, 2, '2026-11-02 00:00:00')")
+            c.execute("INSERT INTO messages (session_id, role, content,"
+                      " created_at) VALUES (10, 'user', 'u1私密',"
+                      " '2026-11-02 01:00:00'),"
+                      " (20, 'user', 'u2私密', '2026-11-02 01:00:00')")
+            # D4：u1 同日已有 body 记录（保留 61.0，不覆盖打卡的 60.0）；
+            # u2 无存量 body（回填 70.0）
+            c.execute("INSERT INTO body_records (user_id, record_date,"
+                      " weight_kg, created_at) VALUES (1, '2026-11-10',"
+                      " 61.0, '2026-11-10 08:00:00')")
+            c.execute("INSERT INTO checkins (user_id, checkin_date,"
+                      " workout_done, diet_followed, weight_kg, created_at)"
+                      " VALUES (1, '2026-11-10', TRUE, TRUE, 60.0,"
+                      " '2026-11-10 09:00:00'),"
+                      " (2, '2026-11-10', TRUE, TRUE, 70.0,"
+                      " '2026-11-10 09:00:00')")
+            c.execute("INSERT INTO workout_logs (user_id, session_date,"
+                      " exercise_name, sets_json, created_at)"
+                      " VALUES (1, '2026-11-10', '深蹲', '[]',"
+                      " '2026-11-10 10:00:00'),"
+                      " (2, '2026-11-10', '自定义动作', '[]',"
+                      " '2026-11-10 10:00:00')")
+            c.execute("INSERT INTO workout_plans (user_id, plan_json,"
+                      " plan_version, status, created_at)"
+                      " VALUES (1, '{\"week\": 1}', 7, 'active',"
+                      " '2026-11-10 00:00:00')")
+
+    def test_dirty_1b_db_backfills(self):
+        from alembic import command
+        self._seed_1b_shaped()
+        _run_with_db_url(lambda: command.upgrade(_alembic_cfg(), "head"))
+        with psycopg.connect(PSYCOPG_URL) as c:
+            msgs = c.execute("SELECT cs.user_id, m.user_id FROM messages m"
+                             " JOIN conversation_sessions cs"
+                             " ON cs.id = m.session_id").fetchall()
+            self.assertTrue(all(a == b for a, b in msgs))
+            cols = {r[0] for r in c.execute(
+                "SELECT column_name FROM information_schema.columns"
+                " WHERE table_name = 'checkins'").fetchall()}
+            self.assertNotIn("weight_kg", cols)  # D4 列已移除
+            body = c.execute("SELECT user_id, record_date, weight_kg"
+                             " FROM body_records ORDER BY user_id").fetchall()
+            self.assertIn((1, date(2026, 11, 10), 61.0), body)
+            self.assertNotIn((1, date(2026, 11, 10), 60.0), body)
+            self.assertIn((2, date(2026, 11, 10), 70.0), body)
+            logs = c.execute("SELECT exercise_name, exercise_id"
+                             " FROM workout_logs ORDER BY user_id").fetchall()
+            self.assertEqual(logs, [("深蹲", "barbell_squat"),
+                                    ("自定义动作", None)])
+            plans = c.execute("SELECT plan_version, schema_version"
+                              " FROM workout_plans").fetchall()
+            # schema_version 回填为 1；plan_version 经 1B 重排为 1..N（此处仅一行）
+            self.assertEqual(plans, [(1, 1)])
+            c.commit()
 
 
 if __name__ == "__main__":

@@ -28,7 +28,7 @@ from sqlalchemy import select, func
 from storage import repository as repo
 from storage.engine import init_db, session_scope
 from storage.models import UserProfile, WorkoutLog, WorkoutPlan
-from _support import reset_engine
+from _support import create_backdated_user, reset_engine
 
 
 class ConcurrencyTestBase(unittest.TestCase):
@@ -77,7 +77,7 @@ class ConcurrencyTestBase(unittest.TestCase):
 class TestConcurrentCheckins(ConcurrencyTestBase):
     def test_different_users_same_date(self):
         users = [repo.create_user(f"u{i}", "h") for i in range(self.THREADS)]
-        d = date(2026, 11, 12)
+        d = date.today()
         self.run_threads(lambda i: repo.upsert_checkin(
             users[i], d, workout_done=True, diet_followed=False))
         for u in users:
@@ -86,16 +86,17 @@ class TestConcurrentCheckins(ConcurrencyTestBase):
             self.assertTrue(rows[0]["workout_done"])
 
     def test_same_user_different_dates(self):
-        uid = repo.create_user("solo", "h")
-        base = date(2026, 11, 1)
+        # 2A/D11：日期不得早于账户创建日——8 个不同日期须用 30 天前注册的用户
+        uid = create_backdated_user("solo", 30)
+        base = date.today() - timedelta(days=self.THREADS - 1)
         self.run_threads(lambda i: repo.upsert_checkin(
-            uid, base + timedelta(days=i), True, True, weight_kg=70 - i * 0.1))
+            uid, base + timedelta(days=i), True, True, note=f"day-{i}"))
         self.assertEqual(len(repo.list_checkins(uid)), self.THREADS)
 
     def test_same_user_same_date_race(self):
         """最严苛：8 线程抢写同一用户同一日期。期望：恰好一行、无异常。"""
         uid = repo.create_user("race", "h")
-        d = date(2026, 11, 12)
+        d = date.today()
         self.run_threads(lambda i: repo.upsert_checkin(
             uid, d, workout_done=bool(i % 2), diet_followed=True,
             note=f"write-{i}"))
@@ -108,7 +109,7 @@ class TestConcurrentCheckins(ConcurrencyTestBase):
 class TestConcurrentBodyRecords(ConcurrencyTestBase):
     def test_same_user_same_date_race(self):
         uid = repo.create_user("race2", "h")
-        d = date(2026, 11, 12)
+        d = date.today()
         self.run_threads(lambda i: repo.upsert_body_record(
             uid, d, weight_kg=round(70.0 - i * 0.1, 1)))
         records = repo.list_body_records(uid)
@@ -159,7 +160,7 @@ class TestConcurrentWorkoutLogByKey(ConcurrencyTestBase):
 
     def test_concurrent_same_key_converges_to_one_row(self):
         uid = repo.create_user("race-log", "h")
-        d = date(2026, 11, 12)
+        d = date.today()
         self.run_threads(lambda i: repo.add_workout_log(
             uid, d, "深蹲", sets=[{"reps": 5 + i}], idempotency_key="race-key"))
         with session_scope() as s:
@@ -169,7 +170,7 @@ class TestConcurrentWorkoutLogByKey(ConcurrencyTestBase):
 
     def test_concurrent_distinct_keys_all_land(self):
         uid = repo.create_user("race-log2", "h")
-        d = date(2026, 11, 12)
+        d = date.today()
         self.run_threads(lambda i: repo.add_workout_log(
             uid, d, "深蹲", sets=[], idempotency_key=f"key-{i}"))
         with session_scope() as s:

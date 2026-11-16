@@ -15,7 +15,7 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, timedelta
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # 支持单模块运行（R-1A-15）
@@ -51,7 +51,10 @@ class IsolationTestBase(unittest.TestCase):
 # 合法例外：
 # - get_user_by_username：认证流程按用户名查用户（登录前不知道 user_id）
 # - create_user：用户注册本身是"用户尚未存在"的操作，天然无 user_id
-_NO_USER_ID_WHITELIST = {"get_user_by_username", "create_user"}
+# - get_exercise / list_exercises（2A/B2-1/E1/D12）：exercises 是全局只读
+#   共享动作目录，无 user_id 维度；seed 只走迁移，运行期无公开写接口
+_NO_USER_ID_WHITELIST = {"get_user_by_username", "create_user",
+                         "get_exercise", "list_exercises"}
 
 
 class TestInterfaceAudit(IsolationTestBase):
@@ -78,10 +81,11 @@ class TestFullDataIsolation(IsolationTestBase):
         super().setUp()
         self.alice = repo.create_user("alice", "h")
         self.bob = repo.create_user("bob", "h")
-        d = date(2026, 11, 12)
+        d = date.today()
         # Alice 写满全数据面
         repo.save_profile(self.alice, {"目标": "减脂"})
-        repo.upsert_checkin(self.alice, d, True, True, weight_kg=60.0)
+        # 2A/D4：打卡不再携带体重（统一走 body_records）
+        repo.upsert_checkin(self.alice, d, True, True)
         repo.upsert_body_record(self.alice, d, weight_kg=60.0)
         repo.create_plan(self.alice, {"week": 1})
         repo.add_workout_log(self.alice, d, "深蹲", sets=[{"reps": 5}])
@@ -103,7 +107,7 @@ class TestFullDataIsolation(IsolationTestBase):
         self.assertEqual(len(repo.list_messages(self.sid, self.alice)), 1)
 
     def test_direct_id_attacks_denied(self):
-        d = date(2026, 11, 12)
+        d = date.today()
         # 用猜测/遍历 id 的方式尝试触碰他人资源
         # B1-2：不存在与他人统一抛 NotFoundError（同文案，防枚举）
         with self.assertRaises(NotFoundError):
@@ -114,7 +118,7 @@ class TestFullDataIsolation(IsolationTestBase):
         self.assertEqual(len(repo.list_messages(self.sid, self.alice)), 1)
 
     def test_checkin_upsert_for_bob_does_not_touch_alice(self):
-        d = date(2026, 11, 12)
+        d = date.today()
         repo.upsert_checkin(self.bob, d, False, False)
         alice_checkin = repo.list_checkins(self.alice)[0]
         self.assertTrue(alice_checkin["workout_done"])  # Alice 数据原样

@@ -21,7 +21,7 @@ from memory.manager import (
 from storage import repository as repo
 from storage.engine import init_db
 from storage.errors import ConflictError, DomainError, NotFoundError
-from _support import reset_engine
+from _support import create_backdated_user, reset_engine
 
 
 class MemoryTestBase(unittest.TestCase):
@@ -132,7 +132,7 @@ class TestUserSnapshot(MemoryTestBase):
     def test_snapshot_assembly(self):
         uid = self.make_user()
         repo.save_profile(uid, {"目标": "减脂", "age": 30})
-        d = date(2026, 11, 12)
+        d = date.today()
         repo.upsert_body_record(uid, d, weight_kg=70.0)
         repo.create_plan(uid, {"week": 1})
         self.mgr.remember(uid, kind="preference", content="不吃牛肉", source="user")
@@ -170,10 +170,11 @@ class TestUserSnapshot(MemoryTestBase):
 
     def test_snapshot_cache_keyed_by_weight_days(self):
         """B1-5：key 为 (user_id, weight_days)，不同天数互不串且各占缓存。"""
-        uid = self.make_user()
+        # 2A/D11：历史日期须晚于账户创建日——用 20 天前注册的用户
+        uid = create_backdated_user("trend", 20)
         for i in range(10):
             repo.upsert_body_record(
-                uid, date(2026, 11, 1) + timedelta(days=i), weight_kg=70.0 - i)
+                uid, date.today() - timedelta(days=9 - i), weight_kg=70.0 - i)
 
         snap7 = self.mgr.get_user_snapshot(uid, weight_days=7)
         snap14 = self.mgr.get_user_snapshot(uid, weight_days=14)

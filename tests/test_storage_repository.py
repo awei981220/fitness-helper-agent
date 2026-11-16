@@ -11,7 +11,7 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, timedelta
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # 支持单模块运行（R-1A-15）
@@ -24,7 +24,7 @@ from storage.errors import (
     ConflictError, DomainError, NotFoundError, PermissionDeniedError,
 )
 from storage.models import UserProfile, WorkoutLog, WorkoutPlan
-from _support import reset_engine
+from _support import create_backdated_user, reset_engine
 
 
 class RepositoryTestBase(unittest.TestCase):
@@ -132,7 +132,7 @@ class TestProfiles(RepositoryTestBase):
 class TestIdempotentUpserts(RepositoryTestBase):
     def test_body_record_upsert(self):
         uid = self.make_user()
-        d = date(2026, 11, 12)
+        d = date.today()
         repo.upsert_body_record(uid, d, weight_kg=70.0)
         repo.upsert_body_record(uid, d, weight_kg=69.2)  # 同日重复提交
 
@@ -142,10 +142,10 @@ class TestIdempotentUpserts(RepositoryTestBase):
 
     def test_checkin_upsert(self):
         uid = self.make_user()
-        d = date(2026, 11, 12)
+        d = date.today()
         repo.upsert_checkin(uid, d, workout_done=False, diet_followed=False)
         repo.upsert_checkin(uid, d, workout_done=True, diet_followed=True,
-                            weight_kg=69.8, note="补记")
+                            note="补记")  # 2A/D4：打卡不再携带体重
 
         checkins = repo.list_checkins(uid)
         self.assertEqual(len(checkins), 1)
@@ -154,7 +154,7 @@ class TestIdempotentUpserts(RepositoryTestBase):
 
     def test_same_date_different_users_independent(self):
         u1, u2 = self.make_user("alice"), self.make_user("bob")
-        d = date(2026, 11, 12)
+        d = date.today()
         repo.upsert_checkin(u1, d, True, True)
         repo.upsert_checkin(u2, d, False, False)
         self.assertEqual(len(repo.list_checkins(u1)), 1)
@@ -167,8 +167,9 @@ class TestBodyRecordOrderLimit(RepositoryTestBase):
 
     def setUp(self):
         super().setUp()
-        self.uid = self.make_user()
-        self.dates = [date(2026, 11, d) for d in (1, 3, 5)]
+        # 2A/D11：历史日期须晚于账户创建日——用 10 天前注册的用户
+        self.uid = create_backdated_user("trend", 10)
+        self.dates = [date.today() + timedelta(days=i) for i in (-2, -1, 0)]
         for i, d in enumerate(self.dates):
             repo.upsert_body_record(self.uid, d, weight_kg=70.0 + i)
 
@@ -209,7 +210,8 @@ class TestPlans(RepositoryTestBase):
         repo.create_plan(uid, {"week": 5})  # 新计划自动归档旧的
 
         active = repo.get_active_plan(uid)
-        self.assertEqual(active, {"week": 5})
+        # R-2A-01：读取侧经 upcast_plan，旧 plan 输出归一化带 schema_version=1
+        self.assertEqual(active, {"week": 5, "schema_version": 1})
 
     # ---- 1B/B1-3：plan_version max+1 单调递增 ----
 
@@ -331,29 +333,33 @@ class TestPatchUpsertSemantics(RepositoryTestBase):
 
     def test_checkin_partial_update_keeps_unset_fields(self):
         uid = self.make_user()
-        d = date(2026, 11, 12)
-        repo.upsert_checkin(uid, d, True, True, weight_kg=60.0, note="晨跑")
-        # 只更新布尔：weight/note 必须保留
+        d = date.today()
+        repo.upsert_checkin(uid, d, True, True, note="晨跑")
+        # 只更新布尔：note 必须保留
         repo.upsert_checkin(uid, d, False, False)
 
         row = repo.list_checkins(uid)[0]
         self.assertFalse(row["workout_done"])
-        self.assertEqual(row["weight_kg"], 60.0)
         self.assertEqual(row["note"], "晨跑")
 
     def test_checkin_explicit_none_clears(self):
         uid = self.make_user()
-        d = date(2026, 11, 12)
-        repo.upsert_checkin(uid, d, True, True, weight_kg=60.0, note="x")
-        repo.upsert_checkin(uid, d, weight_kg=None, note=None)
+        d = date.today()
+        repo.upsert_checkin(uid, d, True, True, note="x")
+        repo.upsert_checkin(uid, d, note=None)
 
         row = repo.list_checkins(uid)[0]
-        self.assertIsNone(row["weight_kg"])
         self.assertIsNone(row["note"])
+
+    def test_checkin_weight_kg_removed_d4(self):
+        """2A/D4：打卡体重列已移除——旧关键字调用响亮失败（TypeError）。"""
+        uid = self.make_user()
+        with self.assertRaises(TypeError):
+            repo.upsert_checkin(uid, date.today(), True, True, weight_kg=60.0)
 
     def test_body_record_partial_update_keeps_body_fat(self):
         uid = self.make_user()
-        d = date(2026, 11, 12)
+        d = date.today()
         repo.upsert_body_record(uid, d, weight_kg=70.0, body_fat_pct=20.0,
                                 waist_cm=80.0)
         # 只更新体重：体脂/腰围保留
@@ -367,7 +373,7 @@ class TestPatchUpsertSemantics(RepositoryTestBase):
     def test_empty_values_is_noop(self):
         """B1-1/A12：全空调用不生成非法 SQL，也不产生行。"""
         uid = self.make_user()
-        d = date(2026, 11, 12)
+        d = date.today()
         repo.upsert_checkin(uid, d)
         repo.upsert_body_record(uid, d)
         self.assertEqual(repo.list_checkins(uid), [])
@@ -376,7 +382,7 @@ class TestPatchUpsertSemantics(RepositoryTestBase):
     def test_first_write_missing_required_raises(self):
         """B1-1：行不存在且缺必填字段 → 领域异常，不留半行。"""
         uid = self.make_user()
-        d = date(2026, 11, 12)
+        d = date.today()
         with self.assertRaises(DomainError):
             repo.upsert_checkin(uid, d, note="只有备注")          # 缺两个布尔
         with self.assertRaises(DomainError):
@@ -387,7 +393,7 @@ class TestPatchUpsertSemantics(RepositoryTestBase):
     def test_required_field_explicit_none_raises(self):
         """R-1A-08：必填字段显式 None 前置抛 DomainError（而非 SQL IntegrityError）。"""
         uid = self.make_user()
-        d = date(2026, 11, 12)
+        d = date.today()
         with self.assertRaises(DomainError):
             repo.upsert_checkin(uid, d, workout_done=True, diet_followed=None)
         with self.assertRaises(DomainError):
@@ -397,7 +403,7 @@ class TestPatchUpsertSemantics(RepositoryTestBase):
 
     def test_upsert_nonexistent_user_raises(self):
         """R-1A-01：外键指向不存在的用户 → DomainError，不静默丢写。"""
-        d = date(2026, 11, 12)
+        d = date.today()
         with self.assertRaises(DomainError):
             repo.upsert_checkin(99999, d, True, True)
         with self.assertRaises(DomainError):
@@ -412,7 +418,7 @@ class TestWorkoutLogOwnership(RepositoryTestBase):
         owner, attacker = self.make_user("alice"), self.make_user("bob")
         plan_id = repo.create_plan(owner, {"week": 1})
         with self.assertRaises(PermissionDeniedError):
-            repo.add_workout_log(attacker, date(2026, 11, 12), "深蹲",
+            repo.add_workout_log(attacker, date.today(), "深蹲",
                                  sets=[], plan_id=plan_id)
 
     def test_cross_user_plan_reference_leaves_no_row(self):
@@ -420,7 +426,7 @@ class TestWorkoutLogOwnership(RepositoryTestBase):
         owner, attacker = self.make_user("alice"), self.make_user("bob")
         plan_id = repo.create_plan(owner, {"week": 1})
         with self.assertRaises(PermissionDeniedError):
-            repo.add_workout_log(attacker, date(2026, 11, 12), "深蹲",
+            repo.add_workout_log(attacker, date.today(), "深蹲",
                                  sets=[], plan_id=plan_id)
         with session_scope() as s:
             n = s.execute(select(func.count()).select_from(WorkoutLog)).scalar()
@@ -429,13 +435,13 @@ class TestWorkoutLogOwnership(RepositoryTestBase):
     def test_nonexistent_plan_reference_denied(self):
         uid = self.make_user()
         with self.assertRaises(NotFoundError):
-            repo.add_workout_log(uid, date(2026, 11, 12), "深蹲",
+            repo.add_workout_log(uid, date.today(), "深蹲",
                                  sets=[], plan_id=99999)
 
     def test_own_plan_reference_ok(self):
         uid = self.make_user()
         plan_id = repo.create_plan(uid, {"week": 1})
-        log_id = repo.add_workout_log(uid, date(2026, 11, 12), "深蹲",
+        log_id = repo.add_workout_log(uid, date.today(), "深蹲",
                                       sets=[{"reps": 5}], plan_id=plan_id)
         self.assertIsInstance(log_id, int)
 
@@ -477,7 +483,7 @@ class TestWorkoutLogIdempotency(RepositoryTestBase):
 
     def test_same_key_twice_single_row_updated(self):
         uid = self.make_user()
-        d = date(2026, 11, 12)
+        d = date.today()
         repo.add_workout_log(uid, d, "深蹲", sets=[{"reps": 5}],
                              idempotency_key="k1")
         log_id = repo.add_workout_log(uid, d, "深蹲", sets=[{"reps": 8}],
@@ -490,21 +496,21 @@ class TestWorkoutLogIdempotency(RepositoryTestBase):
 
     def test_same_date_different_keys_multiple_rows(self):
         uid = self.make_user()
-        d = date(2026, 11, 12)
+        d = date.today()
         repo.add_workout_log(uid, d, "深蹲", sets=[], idempotency_key="a")
         repo.add_workout_log(uid, d, "卧推", sets=[], idempotency_key="b")
         self.assertEqual(len(self._logs(uid)), 2)  # 同日不同 key 不合并
 
     def test_key_none_plain_insert(self):
         uid = self.make_user()
-        d = date(2026, 11, 12)
+        d = date.today()
         repo.add_workout_log(uid, d, "深蹲", sets=[])
         repo.add_workout_log(uid, d, "深蹲", sets=[])  # key=None 原样插入
         self.assertEqual(len(self._logs(uid)), 2)
 
     def test_same_key_different_users_independent(self):
         u1, u2 = self.make_user("alice"), self.make_user("bob")
-        d = date(2026, 11, 12)
+        d = date.today()
         repo.add_workout_log(u1, d, "深蹲", sets=[], idempotency_key="shared")
         repo.add_workout_log(u2, d, "深蹲", sets=[], idempotency_key="shared")
         self.assertEqual(len(self._logs(u1)), 1)
@@ -513,22 +519,22 @@ class TestWorkoutLogIdempotency(RepositoryTestBase):
     def test_retry_updates_payload_not_date_keyed(self):
         """重试不按 session_date 匹配（V2）：换日期同 key 仍命中原行。"""
         uid = self.make_user()
-        repo.add_workout_log(uid, date(2026, 11, 12), "深蹲",
+        repo.add_workout_log(uid, date.today(), "深蹲",
                              sets=[{"reps": 5}], idempotency_key="k1")
-        repo.add_workout_log(uid, date(2026, 11, 13), "深蹲",
+        repo.add_workout_log(uid, (date.today() + timedelta(days=1)), "深蹲",
                              sets=[{"reps": 6}], idempotency_key="k1")
         rows = self._logs(uid)
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0].session_date, date(2026, 11, 13))  # 整单替换
+        self.assertEqual(rows[0].session_date, (date.today() + timedelta(days=1)))  # 整单替换
 
     def test_plan_ownership_enforced_on_keyed_update(self):
         """B1-2：幂等更新路径同样校验 plan 归属。"""
         owner, other = self.make_user("alice"), self.make_user("bob")
         foreign_plan = repo.create_plan(other, {"week": 1})
-        repo.add_workout_log(owner, date(2026, 11, 12), "深蹲", sets=[],
+        repo.add_workout_log(owner, date.today(), "深蹲", sets=[],
                              idempotency_key="k1")
         with self.assertRaises(PermissionDeniedError):
-            repo.add_workout_log(owner, date(2026, 11, 12), "深蹲", sets=[],
+            repo.add_workout_log(owner, date.today(), "深蹲", sets=[],
                                  plan_id=foreign_plan, idempotency_key="k1")
 
 

@@ -71,14 +71,19 @@ class TestUpgradeOnEmptyDb(MigrationTestBase):
         engine = create_engine(f"sqlite:///{self.tmp.name}")
         insp = inspect(engine)
         tables = set(insp.get_table_names())
-        # 9 业务表 + alembic_version
+        # 10 业务表（2A 起 + exercises 目录）+ alembic_version
         expected = {"users", "user_profiles", "body_records", "workout_plans",
                     "workout_logs", "checkins", "conversation_sessions",
-                    "messages", "memory_entries", "alembic_version"}
+                    "messages", "memory_entries", "exercises",
+                    "alembic_version"}
         self.assertTrue(expected.issubset(tables), f"缺表: {expected - tables}")
         # 关键约束与索引在位
         uq = {tuple(u["column_names"]) for u in insp.get_unique_constraints("checkins")}
         self.assertIn(("user_id", "checkin_date"), uq)
+        # 2A/B2-1：目录 seed 9 个动作
+        with engine.connect() as c:
+            n = c.execute(text("SELECT COUNT(*) FROM exercises")).scalar()
+        self.assertEqual(n, 9)
         engine.dispose()
 
 
@@ -347,8 +352,9 @@ class Test1BDataCleanup(MigrationTestBase):
         self.assertIn("unique", str(cm.exception).lower())
         with self.assertRaises(Exception) as cm:
             self._rows("INSERT INTO workout_plans (user_id, plan_json,"
-                       " plan_version, status, created_at)"
-                       " VALUES (1, '{}', 1, 'active', '2026-11-12 00:00:00')")
+                       " plan_version, status, created_at, schema_version)"
+                       " VALUES (1, '{}', 1, 'active',"
+                       " '2026-11-12 00:00:00', 1)")
         self.assertIn("unique", str(cm.exception).lower())
 
     def test_index_shape_after_1b(self):
@@ -385,13 +391,18 @@ class Test1BDataCleanup(MigrationTestBase):
 class Test1BDowngrade(MigrationTestBase):
     """1B：downgrade 成对——删列（batch）+ 恢复单列索引 + 去唯一索引。"""
 
-    def test_downgrade_minus_one_restores_shape(self):
+    def test_downgrade_to_baseline_restores_shape(self):
+        """head → baseline 全量回滚：1B 与 2A 对象均撤销，单列索引恢复。"""
         self.upgrade()
-        self.downgrade("-1")
+        # 2A 之后 head 的前一版不再是 1B，rollback 须直达 baseline
+        self.downgrade("4d821b2af0c9")
         engine = create_engine(f"sqlite:///{self.tmp.name}")
         insp = inspect(engine)
         cols = [c["name"] for c in insp.get_columns("workout_logs")]
         self.assertNotIn("idempotency_key", cols)
+        self.assertNotIn("exercise_id", cols)
+        self.assertNotIn("slot_id", cols)      # 2A/R-2A-02 成对回滚
+        self.assertNotIn("updated_at", cols)    # 2A/R-2A-09 成对回滚
         names = {i["name"] for t in
                  ("user_profiles", "workout_plans", "workout_logs", "messages")
                  for i in insp.get_indexes(t)}
@@ -399,14 +410,19 @@ class Test1BDowngrade(MigrationTestBase):
                          "ix_user_profiles_user_id", "ix_workout_plans_user_id"):
             self.assertIn(restored, names)
         self.assertFalse(any(n.startswith("uq_") for n in names))
+        # 2A 对象撤销：messages.user_id 列与索引消失、exercises 表不存在
+        msg_cols = [c["name"] for c in insp.get_columns("messages")]
+        self.assertNotIn("user_id", msg_cols)
+        self.assertNotIn("ix_messages_user_session", names)
+        self.assertNotIn("exercises", insp.get_table_names())
         # 数据保留（baseline 的表仍在）
         self.assertIn("users", insp.get_table_names())
         engine.dispose()
 
     def test_upgrade_downgrade_upgrade_roundtrip(self):
-        """upgrade → downgrade -1 → upgrade head 不得报错（幂等重建）。"""
+        """upgrade → downgrade(baseline) → upgrade head 不得报错（幂等重建）。"""
         self.upgrade()
-        self.downgrade("-1")
+        self.downgrade("4d821b2af0c9")
         self.upgrade()
         engine = create_engine(f"sqlite:///{self.tmp.name}")
         self.assertIn("uq_logs_user_idemkey",
@@ -416,11 +432,195 @@ class Test1BDowngrade(MigrationTestBase):
 
 
 class Test1BAlembicCheck(MigrationTestBase):
-    """1B：upgrade 至 head 后 alembic check 无漂移（models.py 与库一致）。"""
+    """1B/2A：upgrade 至 head 后 alembic check 无漂移（models.py 与库一致）。"""
 
     def test_check_no_drift_at_head(self):
         self.upgrade()
         command.check(_alembic_cfg())  # 有漂移会抛 autogenerate 差异
+
+
+class Test2AMigration(MigrationTestBase):
+    """2A（B2-1/B2-2/B2-5/B2-8，D4/D12）：目录 seed、messages.user_id
+    回填、checkins.weight_kg 移除回填、exercise_id 回填、降级成对。"""
+
+    def _seed_1b_shaped_db(self):
+        """经 baseline+1B 建旧结构，灌 2A 之前的典型数据。"""
+        self.upgrade("9e3f1b2a7c4d")
+        engine = create_engine(f"sqlite:///{self.tmp.name}")
+        with engine.connect() as c:
+            c.execute(text("INSERT INTO users (id, username, password_hash,"
+                           " created_at) VALUES (1, 'u1', 'h',"
+                           " '2026-11-01 00:00:00'),"
+                           " (2, 'u2', 'h', '2026-11-01 00:00:00')"))
+            # 两用户的会话与消息（B2-2 回填对象）
+            c.execute(text("INSERT INTO conversation_sessions (id, user_id,"
+                           " started_at) VALUES (10, 1, '2026-11-02 00:00:00'),"
+                           " (20, 2, '2026-11-02 00:00:00')"))
+            c.execute(text("INSERT INTO messages (session_id, role, content,"
+                           " created_at) VALUES (10, 'user', 'u1的私密话',"
+                           " '2026-11-02 01:00:00'),"
+                           " (20, 'user', 'u2的私密话',"
+                           " '2026-11-02 01:00:00')"))
+            # 打卡带体重（D4 回填对象）：u1 同日已有 body 记录（保留 body 值）、
+            # u2 同日无 body 记录（须回填）
+            c.execute(text("INSERT INTO body_records (user_id, record_date,"
+                           " weight_kg, created_at) VALUES (1, '2026-11-10',"
+                           " 61.0, '2026-11-10 08:00:00')"))
+            c.execute(text("INSERT INTO checkins (user_id, checkin_date,"
+                           " workout_done, diet_followed, weight_kg,"
+                           " created_at) VALUES (1, '2026-11-10', 1, 1, 60.0,"
+                           " '2026-11-10 09:00:00'),"
+                           " (2, '2026-11-10', 1, 1, 70.0,"
+                           " '2026-11-10 09:00:00')"))
+            # 训练日志（exercise_id 回填对象）：一名匹配目录、一名不匹配
+            c.execute(text("INSERT INTO workout_logs (user_id, session_date,"
+                           " exercise_name, sets_json, created_at)"
+                           " VALUES (1, '2026-11-10', '深蹲', '[]',"
+                           " '2026-11-10 10:00:00'),"
+                           " (1, '2026-11-10', '自定义动作', '[]',"
+                           " '2026-11-10 10:00:00')"))
+            # 旧版计划行（plan schema_version 回填对象，baseline 形状无该列）
+            c.execute(text("INSERT INTO workout_plans (user_id, plan_json,"
+                           " plan_version, status, created_at)"
+                           " VALUES (1, '{\"week\": 1}', 7, 'active',"
+                           " '2026-11-10 00:00:00')"))
+            c.commit()
+        engine.dispose()
+
+    def _rows(self, sql):
+        engine = create_engine(f"sqlite:///{self.tmp.name}")
+        with engine.connect() as c:
+            rows = c.execute(text(sql)).fetchall()
+        engine.dispose()
+        return rows
+
+    def _exec(self, sql):
+        """执行写语句（INSERT/UPDATE，无结果集）。"""
+        engine = create_engine(f"sqlite:///{self.tmp.name}")
+        with engine.connect() as c:
+            c.execute(text(sql))
+            c.commit()
+        engine.dispose()
+
+    def test_messages_user_id_backfilled_and_not_null(self):
+        self._seed_1b_shaped_db()
+        self.upgrade()  # 2A 迁移：加列 → 回填 → NOT NULL + 索引
+
+        rows = self._rows("SELECT m.id, cs.user_id, m.user_id"
+                          " FROM messages m"
+                          " JOIN conversation_sessions cs ON cs.id = m.session_id")
+        self.assertTrue(all(sess_uid == msg_uid
+                            for _, sess_uid, msg_uid in rows))
+        self.assertEqual({r[2] for r in rows}, {1, 2})
+
+        engine = create_engine(f"sqlite:///{self.tmp.name}")
+        insp = inspect(engine)
+        cols = {c["name"]: c for c in insp.get_columns("messages")}
+        self.assertFalse(cols["user_id"]["nullable"], "user_id 必须 NOT NULL")
+        names = {i["name"]: i for i in insp.get_indexes("messages")}
+        self.assertEqual(names["ix_messages_user_session"]["column_names"],
+                         ["user_id", "session_id", "created_at"])
+        engine.dispose()
+
+    def test_checkins_weight_backfilled_then_column_dropped(self):
+        self._seed_1b_shaped_db()
+        self.upgrade()
+
+        engine = create_engine(f"sqlite:///{self.tmp.name}")
+        cols = {c["name"] for c in inspect(engine).get_columns("checkins")}
+        self.assertNotIn("weight_kg", cols)  # 列已移除
+        engine.dispose()
+
+        body = self._rows("SELECT user_id, record_date, weight_kg"
+                          " FROM body_records ORDER BY user_id")
+        # SQLite DATE 以字符串回读；u1：同日已有 body 记录（61.0）→ 打卡的
+        # 60.0 不得覆盖（保留 body 值）
+        self.assertIn((1, "2026-11-10", 61.0), body)
+        self.assertNotIn((1, "2026-11-10", 60.0), body)
+        # u2：无存量 body 记录 → 回填打卡体重 70.0
+        self.assertIn((2, "2026-11-10", 70.0), body)
+
+    def test_workout_logs_exercise_id_backfill(self):
+        self._seed_1b_shaped_db()
+        self.upgrade()
+
+        rows = self._rows("SELECT exercise_name, exercise_id"
+                          " FROM workout_logs ORDER BY id")
+        self.assertEqual(rows[0], ("深蹲", "barbell_squat"))  # 别名命中目录
+        self.assertIsNone(rows[1][1])                          # 未知动作不硬填
+
+    def test_users_timezone_backfilled(self):
+        self._seed_1b_shaped_db()
+        self.upgrade()
+
+        rows = self._rows("SELECT timezone, consent_version FROM users"
+                          " ORDER BY id")
+        self.assertTrue(all(tz == "Asia/Shanghai" for tz, _ in rows))
+        self.assertTrue(all(cv is None for _, cv in rows))  # consent 默认空
+
+    def test_plans_schema_version_backfilled(self):
+        """R-2A-07：迁移前插入的旧 plan 行被回填 schema_version=1。"""
+        self._seed_1b_shaped_db()
+        self.upgrade()
+        # 旧行（迁移前插入，plan_version=7）被回填为 1
+        plans = self._rows("SELECT plan_version, schema_version"
+                           " FROM workout_plans")
+        self.assertEqual(sorted(plans), [(7, 1)])
+        # 新写入可显式指定 2
+        self._exec("INSERT INTO workout_plans (user_id, plan_json,"
+                   " plan_version, status, created_at, schema_version)"
+                   " VALUES (1, '{}', 1, 'archived', '2026-11-10 00:00:00', 2)")
+        plans = self._rows("SELECT plan_version, schema_version"
+                           " FROM workout_plans")
+        self.assertEqual(sorted(plans), [(1, 2), (7, 1)])
+
+    def test_workout_logs_slot_id_and_updated_at_columns(self):
+        """R-2A-02/09：升级后 workout_logs 具 slot_id / updated_at 可空列。"""
+        self._seed_1b_shaped_db()
+        self.upgrade()
+        engine = create_engine(f"sqlite:///{self.tmp.name}")
+        cols = {c["name"]: c for c in
+                inspect(engine).get_columns("workout_logs")}
+        self.assertIn("slot_id", cols)
+        self.assertIn("updated_at", cols)
+        self.assertTrue(cols["slot_id"]["nullable"])
+        self.assertTrue(cols["updated_at"]["nullable"])
+        engine.dispose()
+
+    def test_2a_downgrade_restores_shape(self):
+        """2A 降级成对：目录表删除、列回滚（weight_kg 以可空列恢复）。"""
+        self._seed_1b_shaped_db()
+        self.upgrade()
+        self.downgrade("9e3f1b2a7c4d")
+
+        engine = create_engine(f"sqlite:///{self.tmp.name}")
+        insp = inspect(engine)
+        self.assertNotIn("exercises", insp.get_table_names())
+        cols = {c["name"] for c in insp.get_columns("checkins")}
+        self.assertIn("weight_kg", cols)  # 列恢复（数据不回滚，见迁移 docstring）
+        msgs = {c["name"] for c in insp.get_columns("messages")}
+        self.assertNotIn("user_id", msgs)
+        users = {c["name"] for c in insp.get_columns("users")}
+        self.assertNotIn("timezone", users)
+        logs = {c["name"] for c in insp.get_columns("workout_logs")}
+        self.assertNotIn("slot_id", logs)      # R-2A-02 成对回滚
+        self.assertNotIn("updated_at", logs)    # R-2A-09 成对回滚
+        self.assertNotIn("exercise_id", logs)
+        plans = {c["name"] for c in insp.get_columns("workout_plans")}
+        self.assertNotIn("schema_version", plans)
+        engine.dispose()
+
+    def test_2a_roundtrip_idempotent(self):
+        self._seed_1b_shaped_db()
+        self.upgrade()
+        self.downgrade("9e3f1b2a7c4d")
+        self.upgrade()  # 不得报错（重复执行加列/回填/seed 幂等）
+        engine = create_engine(f"sqlite:///{self.tmp.name}")
+        insp = inspect(engine)
+        self.assertIn("exercises", insp.get_table_names())
+        self.assertFalse({c["name"]: c for c in
+                        insp.get_columns("messages")}["user_id"]["nullable"])
+        engine.dispose()
 
 
 if __name__ == "__main__":

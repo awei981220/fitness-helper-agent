@@ -61,6 +61,28 @@ class TestTDEE(unittest.TestCase):
         with self.assertRaises(ValueError):
             calc_tdee(70, 175, 30, "male", "moderate", goal="飞天")
 
+    def test_kcal_floor_applied_female_d10(self):
+        """2A/B2-5/D10：小体重女性减脂，目标不得低于 max(BMR, 1200)。"""
+        # 45kg/150cm/30y 女：BMR=1076.5，久坐 TDEE≈1292，cut 目标≈1098
+        res = calc_tdee(45, 150, 30, "female", "sedentary", goal="cut")
+        self.assertTrue(res.floor_applied)
+        self.assertEqual(res.target_kcal, 1200)
+
+    def test_kcal_floor_by_sex_constant_d10(self):
+        """男性下限 1500 高于 BMR 时，以 1500 为准。"""
+        # 60kg/170cm/45y 男：BMR=1442.5 < 1500
+        res = calc_tdee(60, 170, 45, "male", "sedentary", goal="cut")
+        self.assertTrue(res.floor_applied)
+        self.assertEqual(res.target_kcal, 1500)
+
+    def test_kcal_floor_not_applied_when_target_above(self):
+        """正常体型不触发下限，行为与 1A 完全一致。"""
+        res = calc_tdee(70, 175, 30, "male", "moderate", goal="cut")
+        self.assertFalse(res.floor_applied)
+        raw = (calc_bmr_mifflin(70, 175, 30, "male")
+               * ACTIVITY_FACTORS["moderate"] * (1 - CUT_DEFICIT[0]))
+        self.assertEqual(res.target_kcal, round(raw))
+
 
 class TestMacros(unittest.TestCase):
     def test_default_split(self):

@@ -25,7 +25,7 @@ from _support import reset_engine
 ALL_TABLES = {
     "users", "user_profiles", "body_records", "workout_plans",
     "workout_logs", "checkins", "conversation_sessions", "messages",
-    "memory_entries",
+    "memory_entries", "exercises",  # 2A/B2-1/D12：动作目录
 }
 
 
@@ -54,13 +54,34 @@ class TestSchema(StorageTestBase):
         self.assertEqual(ALL_TABLES, ALL_TABLES & existing)
 
     def test_all_business_tables_have_user_id(self):
-        # messages 经 session 间接隔离；users 是根表，主键 id 即用户标识
-        business_tables = ALL_TABLES - {"messages", "users"}
+        # 2A/B2-2：messages 已冗余 user_id（RLS 隔离键），不再豁免；
+        # exercises 是全局只读目录（E1）、users 是根表——两者豁免
+        business_tables = ALL_TABLES - {"exercises", "users"}
         engine = get_engine(self.url)
         insp = inspect(engine)
         for table in business_tables:
             cols = {c["name"] for c in insp.get_columns(table)}
             self.assertIn("user_id", cols, f"{table} 缺少 user_id 列")
+
+    def test_messages_user_id_not_null_2a(self):
+        """2A/B2-2：messages.user_id 非空（RLS 隔离键）。"""
+        engine = get_engine(self.url)
+        cols = {c["name"]: c for c in inspect(engine).get_columns("messages")}
+        self.assertIn("user_id", cols)
+        self.assertFalse(cols["user_id"]["nullable"])
+
+    def test_checkins_weight_column_removed_d4(self):
+        """2A/D4：checkins.weight_kg 列已移除（体重统一走 body_records）。"""
+        engine = get_engine(self.url)
+        cols = {c["name"] for c in inspect(engine).get_columns("checkins")}
+        self.assertNotIn("weight_kg", cols)
+
+    def test_audit_timestamp_columns_2a(self):
+        """2A/B2-8：mutable 表（checkins/body_records）带 updated_at 审计列。"""
+        engine = get_engine(self.url)
+        for table in ("checkins", "body_records"):
+            cols = {c["name"] for c in inspect(engine).get_columns(table)}
+            self.assertIn("updated_at", cols, f"{table} 缺少 updated_at")
 
     def test_idempotency_unique_constraints(self):
         engine = get_engine(self.url)
