@@ -257,19 +257,25 @@ class TestSoftDeleteAndConsent(ApiTestBase):
     def test_consent_recorded_and_visible(self):
         tokens = self.register("alice")
         headers = {"Authorization": f"Bearer {tokens['access_token']}"}
-        # R-2B-25：同意版本走 JSON body（不进 URL）
+        # R-2B-25：同意版本走 JSON body（不进 URL）；R-2C-06：只接受
+        # 当前政策版本（api.privacy.PRIVACY_POLICY_VERSION = "1.1"）
+        stale = self.client.post("/api/v1/account/consent", headers=headers,
+                                 json={"version": "v1.2"})
+        self.assertEqual(stale.status_code, 422, stale.text)
         r = self.client.post("/api/v1/account/consent", headers=headers,
-                             json={"version": "v1.2"})
+                             json={"version": "1.1"})
         self.assertEqual(r.status_code, 204, r.text)
         account = self.client.get("/api/v1/account", headers=headers)
-        self.assertEqual(account.json()["consent_version"], "v1.2")
+        self.assertEqual(account.json()["consent_version"], "1.1")
+        self.assertEqual(account.json()["privacy_policy_version"], "1.1")
+        self.assertTrue(account.json()["consent_up_to_date"])
 
 
 class TestDataRights(ApiTestBase):
     def test_export_json_contains_core_sections(self):
         headers = self.auth("alice")
         repo.upsert_body_record(  # 造一条数据验证导出非空
-            self._uid("alice"), date(2026, 11, 16), weight_kg=70.0)
+            self._uid("alice"), date.today(), weight_kg=70.0)
         r = self.client.get("/api/v1/export", headers=headers)
         self.assertEqual(r.status_code, 200, r.text)
         data = r.json()
@@ -281,8 +287,8 @@ class TestDataRights(ApiTestBase):
     def test_export_csv_has_bom_and_sections(self):
         headers = self.auth("alice")
         uid = self._uid("alice")
-        repo.upsert_body_record(uid, date(2026, 11, 16), weight_kg=70.0)
-        repo.upsert_checkin(uid, date(2026, 11, 16), workout_done=True,
+        repo.upsert_body_record(uid, date.today(), weight_kg=70.0)
+        repo.upsert_checkin(uid, date.today(), workout_done=True,
                           diet_followed=True)
         r = self.client.get("/api/v1/export/csv", headers=headers)
         self.assertEqual(r.status_code, 200, r.text)

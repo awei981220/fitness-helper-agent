@@ -33,7 +33,7 @@ import sys
 import threading
 import time
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -1219,6 +1219,259 @@ class TestPg2BMigration(PostgresTestBase):
                           " WHERE table_schema = 'public' AND table_name"
                           " = 'safety_assessments'").fetchone()[0]
             self.assertEqual(n, 1)
+
+class TestPg2CMigration(PostgresTestBase):
+    """上线门禁第 1 批迁移（c3d5e7f9a1b2）PG 侧验证，与 SQLite 侧成对。
+
+    重点：closed_at/archived_at 列建齐；refresh_tokens 自引用 FK
+    confdeltype = 'n'（SET NULL）真实生效（删父行子行置空）；downgrade
+    成对恢复 NO ACTION；alembic check 无漂移。
+    """
+
+    ALEMBIC_MANAGED = True
+
+    def _upgrade(self, revision="head"):
+        from alembic import command
+        command.upgrade(_alembic_cfg(), revision)
+
+    def _downgrade(self, revision):
+        from alembic import command
+        command.downgrade(_alembic_cfg(), revision)
+
+    def _self_fk_confdeltype(self):
+        with psycopg.connect(PSYCOPG_URL) as c:
+            return c.execute(
+                "SELECT confdeltype FROM pg_constraint"
+                " WHERE conrelid = 'refresh_tokens'::regclass"
+                " AND contype = 'f'"
+                " AND confrelid = 'refresh_tokens'::regclass"
+            ).fetchone()[0]
+
+    def test_2c_upgrade_set_null_columns_and_no_drift(self):
+        def action():
+            self._upgrade("7a8b9c0d1e2f")  # 2B head 形状
+            self._upgrade()  # 第 1 批迁移
+        _run_with_db_url(action)
+        self.assertEqual(self._self_fk_confdeltype(), "n")  # SET NULL
+        with psycopg.connect(PSYCOPG_URL, autocommit=True) as c:
+            cols = {r[0] for r in c.execute(
+                "SELECT column_name FROM information_schema.columns"
+                " WHERE table_name = 'conversation_sessions'")}
+            self.assertTrue({"closed_at", "archived_at"}.issubset(cols))
+            # SET NULL 行为实测：删链上父行，子行 replaced_by 置空
+            c.execute("INSERT INTO users (username, password_hash,"
+                      " created_at, timezone)"
+                      " VALUES ('u1', 'h', '2026-11-16 00:00:00',"
+                      " 'Asia/Shanghai')")
+            c.execute("INSERT INTO refresh_tokens (user_id, token_hash,"
+                      " issued_at, expires_at)"
+                      " VALUES (1, 'rh-a', '2026-11-16 00:00:00',"
+                      " '2027-01-01 00:00:00')")
+            c.execute("INSERT INTO refresh_tokens (user_id, token_hash,"
+                      " issued_at, expires_at, replaced_by)"
+                      " VALUES (1, 'rh-b', '2026-11-16 00:00:00',"
+                      " '2027-01-01 00:00:00', 1)")
+            c.execute("DELETE FROM refresh_tokens WHERE id = 1")
+            row = c.execute("SELECT replaced_by FROM refresh_tokens"
+                            " WHERE token_hash = 'rh-b'").fetchone()
+            self.assertIsNone(row[0], "SET NULL：删父行后子行指针置空（G-11）")
+        # alembic check 无漂移（模型与迁移一致）
+        def check():
+            from alembic import command
+            command.check(_alembic_cfg())
+        _run_with_db_url(check)
+
+    def test_2c_downgrade_pairwise(self):
+        def action():
+            self._upgrade()
+            self._downgrade("7a8b9c0d1e2f")  # 回到 2B head
+        _run_with_db_url(action)
+        self.assertEqual(self._self_fk_confdeltype(), "a")  # NO ACTION
+        with psycopg.connect(PSYCOPG_URL, autocommit=True) as c:
+            cols = {r[0] for r in c.execute(
+                "SELECT column_name FROM information_schema.columns"
+                " WHERE table_name = 'conversation_sessions'")}
+            self.assertNotIn("closed_at", cols)
+            self.assertNotIn("archived_at", cols)
+
+
+class TestPgMaintenance(TestPgRLS):
+    """上线门禁 G-05/G-19/G-21：维护角色与应用角色在真实 PG 的行为分界。
+
+    - 维护角色（superuser/owner 连接，相当于 BACKUP_DB_URL 专用角色）：
+      run_maintenance 归档成功且幂等可重入；
+    - 应用角色（无 BYPASSRLS）：run_maintenance 被 G-05 守卫 fail-loud
+      拒绝（MaintenanceRoleError）——避免 RLS 零可见造成的假成功归档；
+    - close_session 归属校验：应用角色下他人会话与不存在统一 NotFoundError
+      （防枚举，G-19）；
+    - pg_try_advisory_xact_lock 事务级互斥：持锁事务未提交时，归档任务
+      lock_conflict（exit code 2，G-21），持锁事务释放后恢复。
+    """
+
+    NOW = datetime(2026, 11, 17, 8, 0, 0)
+
+    def _closed_overdue_session(self, username="mt-a"):
+        uid = self.make_user(username)
+        sid = repo.create_session(uid, factory=self.factory)
+        repo.append_message(sid, uid, "user", "旧消息",
+                            factory=self.factory)
+        repo.close_session(sid, uid,
+                           now=self.NOW - timedelta(days=200),
+                           factory=self.factory)
+        return uid, sid
+
+    def test_maintenance_role_archives_and_reruns_cleanly(self):
+        from maintenance import run_maintenance
+        self._upgrade_and_grant()
+        uid, sid = self._closed_overdue_session()
+        report = run_maintenance(now=self.NOW, factory=self.factory)
+        by_name = {t.name: t for t in report.tasks}
+        self.assertEqual(report.exit_code, 0)
+        self.assertEqual(by_name["archive_stale_sessions"].status, "ok")
+        self.assertEqual(by_name["archive_stale_sessions"].rows, 1)
+        self.assertEqual(by_name["archive_stale_sessions"].detail
+                         ["archived_sessions"], 1)
+        self.assertEqual(repo.list_messages(sid, uid, factory=self.factory),
+                         [])
+        self.assertIsNotNone(repo.get_session_summary(sid, uid,
+                                                      factory=self.factory))
+        # 幂等重跑：零追加零计数（G-31）
+        rerun = run_maintenance(now=self.NOW, factory=self.factory)
+        self.assertEqual(rerun.tasks[-1].rows, 0)
+
+    def test_app_role_rejected_by_maintenance_guard(self):
+        """G-05：应用角色跑维护任务被 fail-loud 拒绝（不假成功）。"""
+        from maintenance import MaintenanceRoleError, run_maintenance
+        self._upgrade_and_grant()
+        self._closed_overdue_session("mt-b")
+        app_url = TEST_POSTGRES_URL.replace(
+            "postgres:postgres@", f"{self.ROLE}:rls-test@", 1)
+        app_factory = EngineFactory(app_url)
+        try:
+            with self.assertRaises(MaintenanceRoleError):
+                run_maintenance(now=self.NOW, factory=app_factory)
+        finally:
+            app_factory.dispose()
+
+    def test_app_role_direct_archive_call_rejected(self):
+        """R-2C-10：绕过 run_maintenance 直接调 repository 归档函数，
+
+        入口守卫同样 fail-loud——应用角色不得"归档完成但消息未删"。"""
+        from maintenance import MaintenanceRoleError
+        from unittest import mock
+        self._upgrade_and_grant()
+        uid, sid = self._closed_overdue_session("mt-g")
+        app_url = TEST_POSTGRES_URL.replace(
+            "postgres:postgres@", f"{self.ROLE}:rls-test@", 1)
+        app_factory = EngineFactory(app_url)
+        try:
+            with self.assertRaises(MaintenanceRoleError):
+                repo.archive_stale_sessions(now=self.NOW,
+                                            factory=app_factory)
+            # 拒绝路径零副作用：消息未删、未归档
+            self.assertEqual(len(repo.list_messages(sid, uid,
+                                                    factory=self.factory)),
+                             1)
+            self.assertIsNone(repo.get_session_summary(sid, uid,
+                                                       factory=self.factory))
+        finally:
+            app_factory.dispose()
+
+    def test_candidate_to_watermark_window_new_message_skipped_pg(self):
+        """R-2C-09（P0）：候选选出后、水位线事务前的新消息（PG 复现
+
+        探针同款窗口）——水位线事务内重校验，本轮不删不置位。"""
+        from unittest import mock
+        self._upgrade_and_grant()
+        uid, sid = self._closed_overdue_session("mt-f")
+        real_archive = repo._archive_session_messages
+        calls = {"n": 0}
+
+        def archive_with_late_append(session_id, now, factory, page_size):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                repo.append_message(sid, uid, "user", "候选后新消息",
+                                    factory=self.factory)
+            return real_archive(session_id, now, factory, page_size)
+
+        with mock.patch.object(repo, "_archive_session_messages",
+                               side_effect=archive_with_late_append):
+            result = repo.archive_stale_sessions(now=self.NOW,
+                                                 factory=self.factory)
+        self.assertEqual(result["archived_sessions"], 0)
+        self.assertEqual(result["deleted_messages"], 0)
+        self.assertEqual([m["content"] for m in repo.list_messages(
+            sid, uid, factory=self.factory)],
+            ["旧消息", "候选后新消息"])
+        sessions = repo.list_user_sessions(uid, factory=self.factory)
+        self.assertIsNone(sessions[0]["archived_at"])
+
+    def test_close_session_ownership_under_app_role(self):
+        """G-19：应用角色 + 会话归属校验——他人会话与不存在统一文案。
+
+        R-2C-07：本用例实际在应用角色（RLS 生效）下执行 close_session，
+        而非 superuser；他人会话在 RLS 下不可见，与不存在会话统一报
+        NotFoundError（不枚举归属）；属主本人在注入上下文下关闭成功。
+        """
+        from storage.engine import (
+            EngineFactory, reset_rls_request, rls_request_context,
+        )
+        from storage.errors import NotFoundError
+        self._upgrade_and_grant()
+        uid, sid = self._closed_overdue_session("mt-c")
+        uid2 = self.make_user("mt-d")
+        app_url = TEST_POSTGRES_URL.replace(
+            "postgres:postgres@", f"{self.ROLE}:rls-test@", 1)
+        app_factory = EngineFactory(app_url)
+        try:
+            token = rls_request_context(uid2)   # 以他人身份注入
+            try:
+                with self.assertRaises(NotFoundError) as ctx_other:
+                    repo.close_session(sid, uid2, factory=app_factory)
+                with self.assertRaises(NotFoundError) as ctx_none:
+                    repo.close_session(999999, uid2, factory=app_factory)
+            finally:
+                reset_rls_request(token)
+            self.assertEqual(str(ctx_other.exception),
+                             str(ctx_none.exception))
+            # 属主本人关闭成功（closed_at 落库；superuser 视角核验）
+            token = rls_request_context(uid)
+            try:
+                repo.close_session(sid, uid, now=self.NOW,
+                                   factory=app_factory)
+            finally:
+                reset_rls_request(token)
+            sessions = repo.list_user_sessions(uid, factory=self.factory)
+            self.assertIsNotNone(sessions[0]["closed_at"])
+        finally:
+            app_factory.dispose()
+
+    def test_pg_advisory_lock_conflict_and_release(self):
+        """G-21：pg_try_advisory_xact_lock 事务级互斥——持锁事务阻塞期间
+        归档任务返回 lock_conflict（exit 2），释放后恢复 ok。"""
+        from maintenance import run_maintenance
+        self._upgrade_and_grant()
+        uid, sid = self._closed_overdue_session("mt-e")
+        holder = psycopg.connect(PSYCOPG_URL)  # 非 autocommit：锁随事务持有
+        holder.execute("SELECT pg_advisory_xact_lock("
+                       "hashtext('archive_stale_sessions'))")
+        try:
+            report = run_maintenance(now=self.NOW, factory=self.factory)
+            by_name = {t.name: t for t in report.tasks}
+            self.assertEqual(by_name["archive_stale_sessions"].status,
+                             "lock_conflict")
+            self.assertEqual(report.exit_code, 2)
+            # 锁冲突期间消息未被清理
+            self.assertEqual(len(repo.list_messages(sid, uid,
+                                                    factory=self.factory)),
+                             1)
+        finally:
+            holder.close()
+        rerun = run_maintenance(now=self.NOW, factory=self.factory)
+        self.assertEqual(rerun.exit_code, 0)
+        self.assertEqual(rerun.tasks[-1].rows, 1)
+        self.assertEqual(repo.list_messages(sid, uid, factory=self.factory),
+                         [])
 
 
 

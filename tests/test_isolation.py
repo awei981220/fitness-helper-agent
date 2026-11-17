@@ -64,6 +64,10 @@ _NO_USER_ID_WHITELIST = {
     # R-2B-31：revoked_tokens 过期行系统级清扫（按时间扫描，与
     # purge_due_deletions 同类；触发点固定为吊销/登出写路径）
     "purge_expired_revoked_tokens",
+    # 上线门禁第 1 批（§5.3）：系统级按时间扫描的维护任务，Z4 调度/
+    # 维护角色调用（G-05），应用角色经 RLS fail-closed 不可执行
+    "purge_expired_password_resets", "purge_expired_refresh_tokens",
+    "archive_stale_sessions",
 }
 
 

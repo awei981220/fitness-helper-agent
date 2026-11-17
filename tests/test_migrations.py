@@ -730,5 +730,116 @@ class Test2BMigration(MigrationTestBase):
         self.assertIn("safety_assessments", set(insp.get_table_names()))
 
 
+class Test2CMigration(MigrationTestBase):
+    """上线门禁第 1 批（G-02/G-11/G-19/G-28/G-31）：closed_at/archived_at
+    列、refresh_tokens 自引用 FK 补 ON DELETE SET NULL（手工重建分路），
+    downgrade 成对 + 往返 + alembic check 无漂移。"""
+
+    def _insp(self):
+        engine = create_engine(f"sqlite:///{self.tmp.name}")
+        return inspect(engine)
+
+    def _self_fk(self):
+        for fk in self._insp().get_foreign_keys("refresh_tokens"):
+            if fk["referred_table"] == "refresh_tokens":
+                return fk
+        self.fail("refresh_tokens 自引用 FK 不存在")
+
+    def test_upgrade_adds_columns_and_set_null_fk(self):
+        self.upgrade()
+        insp = self._insp()
+        cols = {c["name"] for c in insp.get_columns("conversation_sessions")}
+        self.assertTrue({"closed_at", "archived_at"}.issubset(cols))
+        fk = self._self_fk()
+        self.assertEqual((fk["options"] or {}).get("ondelete"), "SET NULL")
+        # SET NULL 行为实测：经 EngineFactory（外键 pragma 开启）删父行
+        from storage.engine import get_engine
+        eng = get_engine(f"sqlite:///{self.tmp.name}")
+        with eng.connect() as c:
+            c.execute(text("INSERT INTO users (username, password_hash,"
+                           " created_at, timezone) VALUES ('u1', 'h',"
+                           " '2026-11-16 00:00:00', 'Asia/Shanghai')"))
+            c.execute(text("INSERT INTO refresh_tokens (user_id, token_hash,"
+                           " issued_at, expires_at)"
+                           " VALUES (1, 'rh-a', '2026-11-16 00:00:00',"
+                           " '2027-01-01 00:00:00')"))
+            c.execute(text("INSERT INTO refresh_tokens (user_id, token_hash,"
+                           " issued_at, expires_at, replaced_by)"
+                           " VALUES (1, 'rh-b', '2026-11-16 00:00:00',"
+                           " '2027-01-01 00:00:00', 1)"))
+            c.execute(text("DELETE FROM refresh_tokens WHERE id = 1"))
+            row = c.execute(text("SELECT replaced_by FROM refresh_tokens"
+                                 " WHERE token_hash = 'rh-b'")).fetchone()
+            c.commit()
+        self.assertIsNone(row[0], "SET NULL：删父行后子行指针置空（G-11）")
+        eng.dispose()
+        # alembic check 无漂移（模型与迁移一致）
+        command.check(_alembic_cfg())
+
+    def test_downgrade_2c_pairwise(self):
+        self.upgrade()
+        self.downgrade("7a8b9c0d1e2f")  # 回到 2B head
+        insp = self._insp()
+        cols = {c["name"] for c in insp.get_columns("conversation_sessions")}
+        self.assertNotIn("closed_at", cols)
+        self.assertNotIn("archived_at", cols)
+        fk = self._self_fk()
+        self.assertIsNone((fk["options"] or {}).get("ondelete"))
+
+    def test_upgrade_downgrade_upgrade_roundtrip(self):
+        self.upgrade()
+        self.downgrade("7a8b9c0d1e2f")
+        self.upgrade()  # 往返不报错
+        cols = {c["name"]
+                for c in self._insp().get_columns("conversation_sessions")}
+        self.assertIn("archived_at", cols)
+
+    def test_upgrade_resumes_from_rename_interruption_window(self):
+        """R-2C-11：上次中断在"旧表已删、改名未完成"窗口（DDL 非事务）——
+
+        refresh_tokens_new 是唯一数据副本，重跑须先改名恢复再走正常
+        重建流程，数据零丢失。"""
+        self.upgrade("7a8b9c0d1e2f")  # 2B head：无 ondelete 的旧结构
+        eng = create_engine(f"sqlite:///{self.tmp.name}")
+        with eng.connect() as c:
+            # 手工推进到中断窗口：新表建好、数据拷完、旧表已删，
+            # RENAME 未执行（模拟掉电/被杀）
+            c.execute(text(
+                "CREATE TABLE refresh_tokens_new ("
+                " id INTEGER NOT NULL, user_id INTEGER NOT NULL,"
+                " token_hash VARCHAR(64) NOT NULL,"
+                " issued_at DATETIME NOT NULL, expires_at DATETIME NOT NULL,"
+                " revoked_at DATETIME, replaced_by INTEGER,"
+                " user_agent VARCHAR(128), PRIMARY KEY (id),"
+                " UNIQUE (token_hash))"))
+            c.execute(text(
+                "INSERT INTO users (username, password_hash, created_at,"
+                " timezone) VALUES ('u1', 'h', '2026-11-16 00:00:00',"
+                " 'Asia/Shanghai')"))
+            c.execute(text(
+                "INSERT INTO refresh_tokens (user_id, token_hash, issued_at,"
+                " expires_at) VALUES (1, 'rh-survivor',"
+                " '2026-11-16 00:00:00', '2027-01-01 00:00:00')"))
+            c.execute(text(
+                "INSERT INTO refresh_tokens_new (id, user_id, token_hash,"
+                " issued_at, expires_at) SELECT id, user_id, token_hash,"
+                " issued_at, expires_at FROM refresh_tokens"))
+            c.execute(text("DROP TABLE refresh_tokens"))
+            c.commit()
+        eng.dispose()
+        # 重跑 upgrade：先恢复唯一副本，再正常重建，数据幸存
+        self.upgrade("head")
+        eng = create_engine(f"sqlite:///{self.tmp.name}")
+        with eng.connect() as c:
+            row = c.execute(text(
+                "SELECT token_hash FROM refresh_tokens WHERE id = 1"
+            )).fetchone()
+            c.commit()
+        self.assertEqual(row[0], "rh-survivor")
+        eng.dispose()
+        fk = self._self_fk()
+        self.assertEqual((fk["options"] or {}).get("ondelete"), "SET NULL")
+
+
 if __name__ == "__main__":
     unittest.main()
