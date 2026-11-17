@@ -14,6 +14,15 @@ data/
 *.xlsx
 *.csv
 
+# 备份产物（上线门禁 §2.3/§4.4：备份必须 age 加密，明文产物禁入库）
+backups/
+*.dump
+*.sqlite
+*.age
+
+# 维护/备份运行期互斥锁文件（§5.3/G-26，运行目录运行时产物）
+.fitness_maintenance.lock
+
 # 系统与编辑器
 .DS_Store
 Thumbs.db

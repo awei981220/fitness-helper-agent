@@ -30,6 +30,11 @@ TASKS: tuple[str, ...] = (
 
 LOCK_FILE_NAME = ".fitness_maintenance.lock"
 
+# PG 全局互斥锁 key（G-26/R-3A-02）：备份、滚动清理、维护整轮在 PG 上
+# 共用同一把会话级 advisory 锁（SQLite 侧对应物为运行目录文件锁）。
+# 会话级而非 xact 级：备份持锁跨 subprocess（pg_dump），整轮持有。
+PG_GLOBAL_LOCK_KEY = "fitness.global_maintenance"
+
 
 class MaintenanceLockError(RuntimeError):
     """维护任务重入互斥冲突（上一轮仍在跑）或锁获取失败。"""
@@ -90,6 +95,45 @@ class MaintenanceReport:
     def to_dict(self) -> dict:
         return {"exit_code": self.exit_code,
                 "tasks": [t.__dict__ for t in self.tasks]}
+
+
+@contextmanager
+def pg_global_lock(session, key: str = PG_GLOBAL_LOCK_KEY):
+    """PG 全局互斥锁（G-26/R-3A-02：备份/清理/维护整轮共用）。
+
+    会话级 advisory 锁（非 xact 级）：持锁跨多条事务/subprocess，
+    finally 显式释放，异常不泄漏。获取失败抛 MaintenanceLockError。
+    """
+    got = session.execute(select(
+        func.pg_try_advisory_lock(func.hashtext(key)))).scalar()
+    if not got:
+        raise MaintenanceLockError(
+            f"PG 全局维护锁被占用（key={key}，另一备份/清理/维护"
+            "仍在跑）")
+    try:
+        yield
+    finally:
+        try:
+            session.execute(select(
+                func.pg_advisory_unlock(func.hashtext(key))))
+        except Exception:
+            pass  # 释放失败不再掩盖原始异常
+
+
+@contextmanager
+def maintenance_file_lock(path: str | None = None):
+    """公开整轮文件锁入口（G-26：备份/清理与维护互斥，同 §5.3 锁）。
+
+    缺省取运行目录 LOCK_FILE_NAME；获取失败抛 MaintenanceLockError。
+    """
+    with _sqlite_file_lock(path or os.path.join(os.getcwd(),
+                                                LOCK_FILE_NAME)):
+        yield
+
+
+def assert_maintenance_role(session) -> None:
+    """公开维护角色守卫（G-05）：备份链路复用同一判定。"""
+    _assert_maintenance_role(session)
 
 
 @contextmanager
@@ -200,7 +244,14 @@ def run_maintenance(now: datetime | None = None,
                                           error=str(exc)))
 
     if f.engine.dialect.name == "postgresql":
-        _run_all()
+        # G-26/R-3A-02：PG 整轮持全局会话锁（与备份/清理互斥，同一把
+        # key）；任务级 xct advisory 锁保留（G-21 任务重入语义不变）
+        lock_session = f.sessionmaker()
+        try:
+            with pg_global_lock(lock_session):
+                _run_all()
+        finally:
+            lock_session.close()
     else:
         with _sqlite_file_lock(os.path.join(os.getcwd(), LOCK_FILE_NAME)):
             _run_all()

@@ -11,8 +11,11 @@ exit code 契约（scripts/maintenance.py CLI，部署侧 cron 每日调用）�
 """
 
 from maintenance.runner import (
-    MaintenanceLockError, MaintenanceRoleError, TaskResult, run_maintenance,
+    MaintenanceLockError, MaintenanceRoleError, TaskResult,
+    assert_maintenance_role, maintenance_file_lock, pg_global_lock,
+    run_maintenance,
 )
 
 __all__ = ["MaintenanceLockError", "MaintenanceRoleError", "TaskResult",
-           "run_maintenance"]
+           "assert_maintenance_role", "maintenance_file_lock",
+           "pg_global_lock", "run_maintenance"]
