@@ -702,13 +702,26 @@ class TestPgBackupE2E(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="fitness-pgbackup-test-")
         self.backup_dir = os.path.join(self.tmp, "backups")
         self.factory = EngineFactory(TEST_POSTGRES_URL)
+        # G-23：settings.db_url 禁含口令——剥除后连接凭 PGPASSWORD
+        # 环境（libpq 自动读取，SQLAlchemy 与 pg_dump 子进程同口径）。
+        # 注意 SQLAlchemy URL.set(password=None) 不会清除口令，须按
+        # 字段重建（同 settings._display_url 口径）
+        u = make_url(TEST_POSTGRES_URL)
+        clean_url = (f"{u.drivername}://{u.username}@{u.host}"
+                     f":{u.port}/{u.database}")
         self.settings = BackupSettings(
             backup_dir=self.backup_dir,
             age_public_key=_FAKE_PUBKEY,
             age_identities=(_FAKE_IDENTITY,),
-            db_url=TEST_POSTGRES_URL)
+            db_url=clean_url)
+        self._old_pgpassword = os.environ.get("PGPASSWORD")
+        os.environ["PGPASSWORD"] = make_url(TEST_POSTGRES_URL).password or ""
 
     def tearDown(self):
+        if self._old_pgpassword is None:
+            os.environ.pop("PGPASSWORD", None)
+        else:
+            os.environ["PGPASSWORD"] = self._old_pgpassword
         self.factory.dispose()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
@@ -763,6 +776,10 @@ class TestRealAgeRoundtrip(unittest.TestCase):
         for p in (ident1, ident2):
             subprocess.run(["age-keygen", "-o", p], check=True,
                            capture_output=True)
+        with open(ident1, encoding="utf-8") as f:
+            id1_text = f.read().strip()
+        with open(ident2, encoding="utf-8") as f:
+            id2_text = f.read().strip()
         pub1 = subprocess.run(["age-keygen", "-y", ident1], check=True,
                               capture_output=True,
                               text=True).stdout.strip()
@@ -772,11 +789,11 @@ class TestRealAgeRoundtrip(unittest.TestCase):
         with open(plain, "wb") as f:
             f.write(payload)
         core._age_encrypt_file(plain, artifact, pub1)
-        self.assertNotEqual(open(artifact, "rb").read(),
-                            payload, "产物必须是密文")
+        with open(artifact, "rb") as f:
+            self.assertNotEqual(f.read(), payload, "产物必须是密文")
         out = os.path.join(self.tmp, "out.txt")
         # G-22：多 identity 依次尝试——id2 不匹配自动落到 id1
-        core._age_decrypt_file(artifact, out, (ident2, ident1))
+        core._age_decrypt_file(artifact, out, (id2_text, id1_text))
         with open(out, "rb") as f:
             self.assertEqual(f.read(), payload)
         fp = core._age_fingerprint(pub1)
@@ -821,6 +838,11 @@ class TestPgBackupBypassRlsE2E(unittest.TestCase):
             c.execute(text(
                 f"GRANT SELECT ON ALL TABLES IN SCHEMA public "
                 f"TO {self.role}"))
+            # pg_dump 读序列现值（如 body_records_id_seq）——表 SELECT
+            # 不含序列权限，缺此授权 dump 即失败
+            c.execute(text(
+                f"GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public "
+                f"TO {self.role}"))
         host = f"{self.url.host}" \
             f"{':' + str(self.url.port) if self.url.port else ''}"
         self.bypass_url = (
@@ -845,7 +867,35 @@ class TestPgBackupBypassRlsE2E(unittest.TestCase):
             c.execute(text(
                 "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
                 "WHERE usename = :r"), {"r": self.role})
+            # 回收 GRANT 权限（库/模式/表/序列）后再删角色，
+            # 否则 DROP ROLE 因依赖对象失败（R-4A-04 实测暴露）
+            c.execute(text(
+                f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public "
+                f"FROM {self.role}"))
+            c.execute(text(
+                f"REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public "
+                f"FROM {self.role}"))
+            c.execute(text(
+                f"REVOKE ALL PRIVILEGES ON SCHEMA public "
+                f"FROM {self.role}"))
+            c.execute(text(
+                f"REVOKE ALL ON DATABASE {self.url.database} "
+                f"FROM {self.role}"))
             c.execute(text(f"DROP ROLE IF EXISTS {self.role}"))
+            # 清理本轮种子数据——fitness_test 是共享持久库，不清理会
+            # 逐轮累积并最终干扰其他用例的行数口径
+            ids = [r[0] for r in c.execute(text(
+                "SELECT id FROM users WHERE username LIKE :pat"),
+                {"pat": f"rls\\_%\\_{self.role[-8:]}"})]
+            if ids:
+                c.execute(text(
+                    "DELETE FROM messages WHERE user_id = ANY(:ids)"),
+                    {"ids": ids})
+                c.execute(text(
+                    "DELETE FROM conversation_sessions "
+                    "WHERE user_id = ANY(:ids)"), {"ids": ids})
+                c.execute(text(
+                    "DELETE FROM users WHERE id = ANY(:ids)"), {"ids": ids})
         self.admin.dispose()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
@@ -853,10 +903,16 @@ class TestPgBackupBypassRlsE2E(unittest.TestCase):
     def test_bypassrls_role_backup_and_restore_e2e(self):
         """G-05 实际准入者：非 owner 但 BYPASSRLS——备份含 RLS 表全量，
         恢复演练（含维护重放）全绿。"""
-        # 种子数据以 superuser 写入（应用视角的全量）
-        uid1 = repo.create_user("rls_a", password_hash="h",
+        # 种子数据以 superuser 写入（应用视角的全量）；用户名按本
+        # 轮角色名派生——fitness_test 是共享持久库，写死用户名会与
+        # 历史遗留行撞唯一约束（R-4A-04 实测暴露）
+        tag = self.role[-8:]
+        with self.admin.engine.connect() as c:
+            before_msgs = c.execute(
+                text("SELECT count(*) FROM messages")).scalar_one()
+        uid1 = repo.create_user(f"rls_a_{tag}", password_hash="h",
                                 factory=self.admin)
-        uid2 = repo.create_user("rls_b", password_hash="h",
+        uid2 = repo.create_user(f"rls_b_{tag}", password_hash="h",
                                 factory=self.admin)
         for uid in (uid1, uid2):
             sid = repo.create_session(uid, factory=self.admin)
@@ -866,7 +922,7 @@ class TestPgBackupBypassRlsE2E(unittest.TestCase):
         with self.admin.engine.connect() as c:
             expect_messages = c.execute(
                 text("SELECT count(*) FROM messages")).scalar_one()
-        self.assertEqual(expect_messages, 4)
+        self.assertEqual(expect_messages, before_msgs + 4)
         result = run_backup(self.settings, factory=self.factory,
                             _encrypt_file=_fake_encrypt)
         self.assertEqual(result.engine, "postgresql")
