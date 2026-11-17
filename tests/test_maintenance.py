@@ -663,6 +663,38 @@ class TestMaintenanceCli(MaintenanceTestBase):
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(module.main(), 2)
 
+    def test_cli_task_failure_exit_1(self):
+        """§6 告警契约：有任务失败 exit 1（监控非 0 即告警）。"""
+        module = self._load_cli()
+        import io
+        import contextlib
+        from maintenance.runner import MaintenanceReport, TaskResult
+        report = MaintenanceReport(tasks=[
+            TaskResult(name="purge_due_deletions", status="error",
+                       error="boom（测试）")])
+        with mock.patch("maintenance_cli.run_maintenance",
+                        return_value=report), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(module.main(), 1)
+
+    def test_cli_explicit_url_overrides_env(self):
+        """R-4A-01：--url 显式目标库覆盖 BACKUP_DB_URL 环境，
+        灾难恢复重放维护不会误连生产库。"""
+        module = self._load_cli()
+        import io
+        import contextlib
+        url = f"sqlite:///{self.tmp.name}"
+        with mock.patch.dict(
+                os.environ,
+                {"BACKUP_DB_URL": "postgresql+psycopg://prod@h/db"},
+                clear=False):
+            with mock.patch("maintenance_cli.run_maintenance") as run, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                run.return_value.exit_code = 0
+                run.return_value.to_dict.return_value = {"exit_code": 0}
+                self.assertEqual(module.main(["--url", url]), 0)
+            run.assert_called_once_with(url=url)
+
 
 # ---------------------------------------------------------------------------
 # G-18：隐私政策升版 + 账户信息保留期字段；G-19 close 端点

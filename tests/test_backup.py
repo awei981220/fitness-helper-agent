@@ -20,6 +20,7 @@ BackupSettings/gitignore + 三 CLI（依据 docs/上线门禁方案设计.md §2
     python -m unittest tests.test_backup -v
 """
 
+import contextlib
 import importlib.util
 import io
 import json
@@ -540,6 +541,81 @@ class TestCliContracts(BackupTestBase):
         with mock.patch.dict(os.environ, {"BACKUP_KEEP_DAYS": "0"},
                              clear=False):
             with mock.patch("sys.stdout", new=io.StringIO()) as buf:
+                self.assertEqual(mod.main(), 1)
+        self.assertEqual(json.loads(buf.getvalue())["exit_code"], 1)
+
+    def test_restore_check_cli_log_appends_jsonl(self):
+        """§6 恢复演练留痕：--log 追加 JSONL 运行台账（成功也记录）。"""
+        self._run_backup()
+        mod = _load_script("restore_check")
+        log = os.path.join(self.tmp, "logs", "restore.jsonl")
+        env = {"BACKUP_DIR": self.backup_dir,
+               "BACKUP_AGE_IDENTITY": _FAKE_IDENTITY}
+        with mock.patch("backup.restore._age_decrypt_file",
+                        side_effect=_fake_decrypt), \
+                mock.patch.dict(os.environ, env, clear=False):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(mod.main(["--log", log]), 0)
+            # 再次运行追加第二行（不覆盖）
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(mod.main(["--log", log]), 0)
+        with open(log, encoding="utf-8") as f:
+            lines = f.readlines()
+        self.assertEqual(len(lines), 2)
+        record = json.loads(lines[0])
+        self.assertEqual(record["exit_code"], 0)
+        self.assertEqual(record["engine"], "sqlite")
+        names = [c[0] for c in record["checks"]]
+        self.assertIn("maintenance_replay", names)
+        self.assertIn("ts_utc", record)
+
+    def test_restore_check_cli_log_records_failure(self):
+        """§6：演练失败同样留痕（exit 1 + error），台账可核对断点。"""
+        self._run_backup()
+        ages = [n for n in os.listdir(self.backup_dir)
+                if n.endswith(".age")]
+        self.assertEqual(len(ages), 1)
+        with open(os.path.join(self.backup_dir, ages[0]), "r+b") as f:
+            f.seek(0)
+            f.write(b"X")  # 篡改密文 → SHA-256 校验失败
+        mod = _load_script("restore_check")
+        log = os.path.join(self.tmp, "restore.jsonl")
+        with mock.patch.dict(os.environ,
+                             {"BACKUP_DIR": self.backup_dir,
+                              "BACKUP_AGE_IDENTITY": _FAKE_IDENTITY},
+                             clear=False):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(mod.main(["--log", log]), 1)
+        with open(log, encoding="utf-8") as f:
+            record = json.loads(f.readline())
+        self.assertEqual(record["exit_code"], 1)
+        self.assertIn("SHA-256", record["error"])
+
+    def test_restore_check_cli_unknown_arg_rejected(self):
+        """R-4A-03：未知参数严格报错，不静默忽略。"""
+        mod = _load_script("restore_check")
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                mod.main(["--logg", "/tmp/x.jsonl"])
+
+    def test_restore_corrupt_manifest_fails_structured(self):
+        """R-4A-03：manifest 损坏（非合法 JSON）转 RestoreError，
+        CLI 输出结构化 JSON exit 1 而非 traceback。"""
+        self._run_backup()
+        ages = [n for n in os.listdir(self.backup_dir)
+                if n.endswith(".age")]
+        with open(os.path.join(self.backup_dir,
+                               ages[0] + ".manifest.json"),
+                  "w", encoding="utf-8") as f:
+            f.write("{not-valid-json")
+        with self.assertRaisesRegex(RestoreError, "损坏"):
+            run_restore_check(self.settings, _decrypt_file=_fake_decrypt)
+        mod = _load_script("restore_check")
+        with mock.patch.dict(os.environ,
+                             {"BACKUP_DIR": self.backup_dir,
+                              "BACKUP_AGE_IDENTITY": _FAKE_IDENTITY},
+                             clear=False):
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
                 self.assertEqual(mod.main(), 1)
         self.assertEqual(json.loads(buf.getvalue())["exit_code"], 1)
 
