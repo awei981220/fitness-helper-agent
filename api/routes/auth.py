@@ -26,8 +26,8 @@ from api.schemas import (
 )
 from api.security import (
     AuthError, decode_access_token, hash_password, issue_token_pair,
-    logout, request_password_reset, confirm_password_reset,
-    rotate_token_pair, verify_password,
+    logout, password_needs_rehash, request_password_reset,
+    confirm_password_reset, rotate_token_pair, verify_password,
 )
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -76,6 +76,12 @@ def login(payload: LoginRequest, request: Request, response: Response,
     if dto is None or dto.deleted_at is not None \
             or not verify_password(dto.password_hash, payload.password):
         raise AuthError("unauthorized", "用户名或密码错误")
+    # §3.2/G-12：argon2 参数升级后的 rehash 时机——登录校验成功即按
+    # 新参数重算落库，不强制批量迁移
+    if password_needs_rehash(dto.password_hash):
+        repo.update_password_hash(dto.id,
+                                  hash_password(payload.password),
+                                  factory=factory)
     tokens = issue_token_pair(settings, dto.id,
                               user_agent=request.headers.get("user-agent"),
                               factory=factory)

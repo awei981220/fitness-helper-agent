@@ -201,6 +201,18 @@ def get_user(user_id: int, factory: EngineFactory | None = None
                           deleted_at=u.deleted_at)
 
 
+def update_password_hash(user_id: int, password_hash: str,
+                         factory: EngineFactory | None = None) -> None:
+    """登录 rehash 落库（§3.2/G-12 更正）：argon2 参数升级后，校验成功
+
+    即按新参数重算哈希更新，不强制批量迁移。"""
+    with session_scope(factory=factory) as s:
+        user = s.get(User, user_id)
+        if user is None:
+            raise DomainError(f"用户 {user_id} 不存在")
+        user.password_hash = password_hash
+
+
 # ---------------------------------------------------------------------------
 # 档案（版本化：更新=插新行+切换 is_current；乐观锁 1B/B1-3）
 # ---------------------------------------------------------------------------

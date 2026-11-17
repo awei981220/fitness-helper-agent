@@ -1,6 +1,8 @@
 """FastAPI 应用组装（2B/B2-7）：CORS 白名单、异常映射、限流器、路由挂载。
 
-- 生产缺失 JWT_SECRET 启动即报错（api.config.load_settings）；
+- 生产缺失 JWT_SECRETS / JWT_SECRET（两者皆无）启动即报错
+  （api.config.load_settings；JWT_SECRETS 优先，JWT_SECRET 兼容
+  回退为 kid=k1 单密钥，G-04/G-15）；
 - LLM 默认注入 ScriptedLLM 离线兜底（Z1：真实客户端留联调批），
   联调时经 create_app(llm=...) 注入真实 LLMPort 实现；
 - 引擎工厂经 create_app(factory=...) 注入；缺省走默认工厂，

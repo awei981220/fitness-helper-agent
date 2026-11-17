@@ -17,7 +17,8 @@ from datetime import datetime, timedelta, timezone
 
 import jwt
 from argon2 import PasswordHasher
-from argon2.exceptions import VerificationError, VerifyMismatchError
+from argon2.exceptions import (InvalidHashError, VerificationError,
+                               VerifyMismatchError)
 
 from storage import repository as repo
 from storage.engine import EngineFactory, session_scope
@@ -46,9 +47,25 @@ def hash_password(plain: str) -> str:
 
 
 def verify_password(password_hash: str, plain: str) -> bool:
+    """口令校验；不匹配/哈希损坏/异构格式一律返回 False（认证失败，
+
+    R-2D-05：损坏哈希不得把登录打成 500——InvalidHashError 按失败
+    处理，与错误口令同语义，不泄露哈希状态）。"""
     try:
         return _hasher.verify(password_hash, plain)
-    except (VerifyMismatchError, VerificationError):
+    except (VerifyMismatchError, VerificationError, InvalidHashError):
+        return False
+
+
+def password_needs_rehash(password_hash: str) -> bool:
+    """argon2 参数升级后的 rehash 时机判定（§3.2/G-12 更正）：
+
+    下次登录校验成功时按新参数 rehash 落库，不强制批量迁移；
+    无法判定的哈希（损坏/异构格式）返回 False——登录会先被
+    verify_password 按认证失败拦下（R-2D-05），不会到达本函数。"""
+    try:
+        return _hasher.check_needs_rehash(password_hash)
+    except (VerificationError, ValueError):
         return False
 
 
@@ -61,12 +78,14 @@ def _utcnow() -> datetime:
 
 
 def _create_access_token(settings: ApiSettings, user_id: int) -> tuple[str, str, datetime]:
+    # G-04：取 active 密钥，令牌头带 kid（轮换时按 kid 验签）
+    kid, secret = settings.secrets.signing_key()
     jti = uuid.uuid4().hex
     exp = _utcnow() + timedelta(seconds=settings.access_token_ttl_seconds)
     payload = {"sub": str(user_id), "jti": jti, "exp": exp,
                "iat": _utcnow(), "typ": "access"}
-    return jwt.encode(payload, settings.jwt_secret,
-                      algorithm=settings.jwt_algorithm), jti, exp
+    return jwt.encode(payload, secret, algorithm=settings.jwt_algorithm,
+                      headers={"kid": kid}), jti, exp
 
 
 def issue_token_pair(settings: ApiSettings, user_id: int,
@@ -130,9 +149,22 @@ def logout(settings: ApiSettings, refresh_token: str | None,
 
 
 def decode_access_token(settings: ApiSettings, token: str) -> dict:
-    """解 access JWT 并做吊销检查；异常统一映射 AuthError(401)。"""
+    """解 access JWT 并做吊销检查；异常统一映射 AuthError(401)。
+
+    G-04：按令牌头 kid 查验签密钥，未带 kid 的存量令牌视为 "k1"
+    （回退兼容）；未知 kid 拒绝（防回滚）；algorithms 显式白名单
+    （G-22，不依赖库默认值）。
+    """
     try:
-        payload = jwt.decode(token, settings.jwt_secret,
+        header = jwt.get_unverified_header(token)
+    except jwt.PyJWTError as e:
+        raise AuthError("invalid_token", f"access 令牌无效：{e}") from e
+    kid = header.get("kid", "k1")  # 存量令牌回退（G-04）
+    secret = settings.secrets.verify_key(kid)
+    if secret is None:
+        raise AuthError("invalid_token", f"access 令牌 kid 未知：{kid}")
+    try:
+        payload = jwt.decode(token, secret,
                              algorithms=[settings.jwt_algorithm])
     except jwt.PyJWTError as e:
         raise AuthError("invalid_token", f"access 令牌无效：{e}") from e

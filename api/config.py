@@ -10,10 +10,16 @@ from dataclasses import dataclass, field
 
 from dotenv import load_dotenv  # R-2B-28：与 storage/engine 对齐 .env 加载
 
+from api.secrets import SecretConfigError, SecretStore
+
 
 @dataclass(frozen=True)
 class ApiSettings:
-    jwt_secret: str
+    # G-17：JWT 密钥不存 dataclass 普通字段，经非 dataclass 的
+    # SecretStore 持有——asdict 对非 dataclass 字段走 deepcopy，
+    # SecretStore.__deepcopy__ 返回自身，asdict/日志路径无 secret 值
+    # （R-2D-02：原"只按引用复制"表述已勘误）
+    secrets: SecretStore
     access_token_ttl_seconds: int = 15 * 60        # 15 分钟（B2-7 item 1）
     refresh_token_ttl_seconds: int = 30 * 24 * 3600  # 30 天滑动（B2-7 item 1）
     jwt_algorithm: str = "HS256"
@@ -33,25 +39,32 @@ class ApiSettings:
 
 def load_settings() -> ApiSettings:
     # R-2B-28：先加载 .env（不覆盖已导出变量），保证仅配置 .env 时
-    # JWT_SECRET / APP_ENV / PASSWORD_RESET_DEV_CHANNEL 一致生效
+    # JWT_SECRETS / JWT_SECRET / APP_ENV / PASSWORD_RESET_DEV_CHANNEL
+    # 一致生效
     load_dotenv()
-    secret = os.getenv("JWT_SECRET")
     env = os.getenv("APP_ENV", "").strip().lower()
-    if not secret:
+    if not os.getenv("JWT_SECRETS") and not os.getenv("JWT_SECRET"):
         # R-2B-15：fail-closed——仅显式声明 development/test 才允许开发
         # 缺省密钥；其余（含 APP_ENV 未设置的部署）一律启动失败，
         # 防"忘配 APP_ENV=production"落入已知密钥
         if env in ("development", "dev", "test", "ci"):
-            secret = "dev-only-insecure-secret-change-me"
+            store = SecretStore.single("dev-only-insecure-secret-change-me")
         else:
             raise RuntimeError(
-                "启动失败，缺少必需配置：JWT_SECRET"
+                "启动失败，缺少必需配置：JWT_SECRETS 或 JWT_SECRET"
                 f"（当前 APP_ENV={env or '未设置'}；"
                 "开发环境请显式设置 APP_ENV=development）")
+    else:
+        # G-15：配置非法（坏 JSON/kid 重复/多 active/缺字段）启动即
+        # 报错，消息只含 kid 与结构信息，不含 secret
+        try:
+            store = SecretStore.from_env()
+        except SecretConfigError as e:
+            raise RuntimeError(f"启动失败，JWT 密钥配置非法：{e}") from e
     origins = tuple(o.strip() for o in os.getenv(
         "CORS_ORIGINS", "http://localhost:5173").split(",") if o.strip())
     return ApiSettings(
-        jwt_secret=secret,
+        secrets=store,
         cors_origins=origins or ("http://localhost:5173",),
         cookie_secure=env == "production",
         password_reset_dev_channel=_env_flag(
