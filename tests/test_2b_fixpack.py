@@ -39,6 +39,7 @@ from agent.llm import ScriptedLLM
 from agent.safety import assess_and_record
 from api.config import ApiSettings
 from api.main import create_app
+from api.secrets import SecretStore
 from storage import repository as repo
 from storage.engine import init_db
 from storage.errors import ConflictError
@@ -50,7 +51,9 @@ _TEST_SECRET = "test-secret-not-for-production"
 
 
 def _settings(**overrides) -> ApiSettings:
-    base = {"jwt_secret": _TEST_SECRET, "cookie_secure": False}
+    # G-25：jwt_secret 字段已移除，改经 SecretStore 注入（G-17）
+    base = {"secrets": SecretStore.single(_TEST_SECRET),
+            "cookie_secure": False}
     base.update(overrides)
     return ApiSettings(**base)
 
@@ -539,7 +542,8 @@ class TestEnvFileLoading(FixpackTestBase):
         env_path = os.path.join(root, ".env")
         backup = (open(env_path, "rb").read()
                   if os.path.exists(env_path) else None)
-        keys = ("JWT_SECRET", "APP_ENV", "PASSWORD_RESET_DEV_CHANNEL")
+        keys = ("JWT_SECRET", "JWT_SECRETS", "APP_ENV",
+                "PASSWORD_RESET_DEV_CHANNEL")
         with mock.patch.dict(os.environ):
             for k in keys:
                 os.environ.pop(k, None)
@@ -549,7 +553,8 @@ class TestEnvFileLoading(FixpackTestBase):
                             "JWT_SECRET=dotenv-secret-for-test\n"
                             "PASSWORD_RESET_DEV_CHANNEL=true\n")
                 settings = load_settings()
-                self.assertEqual(settings.jwt_secret,
+                # G-25：jwt_secret 字段移除，经 SecretStore 访问（G-17）
+                self.assertEqual(settings.secrets.verify_key("k1"),
                                  "dotenv-secret-for-test")
                 self.assertTrue(settings.password_reset_dev_channel)
             finally:

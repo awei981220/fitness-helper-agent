@@ -32,6 +32,7 @@ from fastapi.testclient import TestClient
 from agent.safety import assess_and_record
 from api.config import ApiSettings
 from api.main import create_app
+from api.secrets import SecretStore
 from api.security import issue_token_pair
 from storage import repository as repo
 from storage.engine import init_db
@@ -44,7 +45,9 @@ _TEST_SECRET = "test-secret-not-for-production"
 
 def _settings(**overrides) -> ApiSettings:
     # cookie_secure=False：TestClient 走 http，secure Cookie 会被丢弃
-    base = {"jwt_secret": _TEST_SECRET, "cookie_secure": False}
+    # G-25：jwt_secret 字段已移除，改经 SecretStore 注入（G-17）
+    base = {"secrets": SecretStore.single(_TEST_SECRET),
+            "cookie_secure": False}
     base.update(overrides)
     return ApiSettings(**base)
 

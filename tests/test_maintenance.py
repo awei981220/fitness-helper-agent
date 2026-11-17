@@ -42,6 +42,7 @@ from api.main import create_app  # noqa: E402
 from api.privacy import (  # noqa: E402
     MESSAGE_RETENTION_CLAUSE, MESSAGE_RETENTION_DAYS, PRIVACY_POLICY_VERSION,
 )
+from api.secrets import SecretStore  # noqa: E402
 from maintenance import MaintenanceLockError, run_maintenance  # noqa: E402
 from memory.manager import MemoryManager  # noqa: E402
 from storage import repository as repo  # noqa: E402
@@ -58,7 +59,9 @@ _TEST_SECRET = "test-secret-not-for-production"
 
 def _settings(**overrides):
     from api.config import ApiSettings
-    base = {"jwt_secret": _TEST_SECRET, "cookie_secure": False}
+    # G-25：jwt_secret 字段已移除，改经 SecretStore 注入（G-17）
+    base = {"secrets": SecretStore.single(_TEST_SECRET),
+            "cookie_secure": False}
     base.update(overrides)
     return ApiSettings(**base)
 
