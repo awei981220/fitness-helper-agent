@@ -14,9 +14,10 @@ from fastapi import APIRouter, Depends
 
 from storage import repository as repo
 from storage.engine import EngineFactory
-from storage.errors import PermissionDeniedError
+from storage.errors import DomainError, PermissionDeniedError
 
 from api.deps import get_factory, rate_limit, rls_context, rls_context_allow_deleted
+from api.privacy import PRIVACY_POLICY_VERSION
 from api.schemas import AccountDeleteRequest, ConsentRequest
 from api.security import verify_password
 
@@ -38,6 +39,11 @@ def get_account(user=Depends(rls_context),
         "created_at": u.created_at,
         "deletion_scheduled_at": scheduled,
         "soft_delete_grace_days": repo.SOFT_DELETE_GRACE_DAYS,
+        # 上线门禁 G-18：消息明细保留期用户可见（隐私政策 v1.1 条款）
+        "message_retention_days": repo.MESSAGE_RETENTION_DAYS,
+        # R-2C-06：政策版本入 API，客户端可据此判断 consent 是否过期
+        "privacy_policy_version": PRIVACY_POLICY_VERSION,
+        "consent_up_to_date": (u.consent_version == PRIVACY_POLICY_VERSION),
     }
 
 
@@ -45,6 +51,11 @@ def get_account(user=Depends(rls_context),
 def record_consent(payload: ConsentRequest,
                    user=Depends(rls_context),
                    factory: EngineFactory | None = Depends(get_factory)):
+    # R-2C-06：只接受当前政策版本的同意记录，旧/未知版本显式拒绝（422），
+    # 避免客户端用任意版本号"刷新"同意时间线
+    if payload.version != PRIVACY_POLICY_VERSION:
+        raise DomainError(
+            f"同意版本与当前隐私政策版本（{PRIVACY_POLICY_VERSION}）不一致")
     repo.record_consent(user.id, payload.version, factory=factory)
 
 

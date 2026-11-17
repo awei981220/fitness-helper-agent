@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from storage.engine import EngineFactory, session_scope
@@ -791,6 +791,11 @@ def append_message(session_id: int, user_id: int, role: str,
             f"消息角色必须是 {VALID_MESSAGE_ROLES} 之一，实际: {role!r}")
     with session_scope(factory=factory) as s:
         sess = _owned_session(s, session_id, user_id)
+        # 上线门禁 G-31：新消息 = 会话重新激活——清归档标记（重新进入
+        # 保留周期，未来可再次归档）与关闭标记（关闭计时与"活跃 =
+        # 最近 180 天内有消息"口径自洽，G-19）
+        sess.archived_at = None
+        sess.closed_at = None
         # B2-2：user_id 随消息落库（RLS 隔离键 + 审计直查维度），
         # 取自已校验归属的会话，保证与会话属主一致
         row = Message(session_id=session_id, user_id=sess.user_id,
@@ -798,6 +803,22 @@ def append_message(session_id: int, user_id: int, role: str,
         s.add(row)
         s.flush()
         return row.id
+
+
+def close_session(session_id: int, user_id: int,
+                  now: datetime | None = None,
+                  factory: EngineFactory | None = None) -> None:
+    """上线门禁 G-02/G-19：用户显式关闭会话（写 closed_at）。
+
+    ended_at 保持归档边界语义不改，会话"真正关闭"时间落 closed_at；
+    归属校验同 _owned_session（不存在与他人统一 NotFoundError，防枚举，
+    API 层 404）。重复关闭 = 刷新关闭时间（幂等，无副作用）；关闭后再
+    发消息由 append_message 清 closed_at 重新激活。
+    """
+    now = now or _utcnow()
+    with session_scope(factory=factory) as s:
+        sess = _owned_session(s, session_id, user_id)
+        sess.closed_at = now
 
 
 def list_messages(session_id: int, user_id: int,
@@ -828,7 +849,9 @@ def list_user_sessions(user_id: int,
             .where(ConversationSession.user_id == user_id)
             .order_by(ConversationSession.id.desc())).scalars().all()  # 主键排序，避免同秒歧义
         return [{"session_id": r.id, "started_at": r.started_at,
-                 "ended_at": r.ended_at, "summary": r.summary} for r in rows]
+                 "ended_at": r.ended_at, "closed_at": r.closed_at,
+                 "archived_at": r.archived_at, "summary": r.summary}
+                for r in rows]
 
 
 # ---------------------------------------------------------------------------
@@ -948,20 +971,68 @@ def delete_memory(user_id: int, entry_id: int, deleted_by: str = "user",
 
 
 # ---------------------------------------------------------------------------
-# 2B/B2-6：会话上下文归档（超 token 预算时确定性摘录写入 summary/ended_at）
+# 2B/B2-6 + 上线门禁 G-24/G-29：会话摘要（token 预算归档 + 保留策略归档共用）
 # ---------------------------------------------------------------------------
+
+# 单字段 summary 上限（字符数）：超出后保留最新条目，旧内容以截断
+# 标记收尾——审计链定义（G-29）：截断后保留最新归档窗口的摘要 +
+# 会话壳 + ended_at/closed_at 时间线；早期归档正文不永久保留。
+SUMMARY_MAX_CHARS = 2000
+SUMMARY_TRUNCATION_MARKER = "……（早期归档说明已截断）"
+
+
+def _write_summary_entries(sess: ConversationSession, parts: list[str],
+                           *, keep_newest_tail: bool = True) -> None:
+    """按给定顺序合并写入 summary（None/空段跳过，段间以换行连接）。
+
+    parts 即完整有序条目列表（调用方决定顺序）：保留策略归档 =
+    既有条目在前、新条目追加在后（keep_newest_tail=True，超限从
+    尾部保留完整最新条目）；token 预算归档 = 新摘要在前、既有条目
+    在后（keep_newest_tail=False，超限从头部保留——最新预算窗口
+    优先，G-24/R-2C-02）。
+    超出 SUMMARY_MAX_CHARS 时按上述端保留完整条目（旧条目整段丢弃，
+    保证保留的都是完整条目），丢弃端换以截断标记收尾（G-29）。
+    """
+    parts = [p for p in parts if p]
+    merged = "\n".join(parts)
+    if len(merged) <= SUMMARY_MAX_CHARS:
+        sess.summary = merged
+        return
+    marker = SUMMARY_TRUNCATION_MARKER
+    kept: list[str] = []
+    total = len(marker)
+    ordered = reversed(parts) if keep_newest_tail else iter(parts)
+    for entry in ordered:
+        extra = len(entry) + (1 if kept else 0)  # 段间换行符
+        if total + extra > SUMMARY_MAX_CHARS:
+            break  # 另一端条目整段丢弃
+        kept.append(entry)
+        total += extra
+    if keep_newest_tail:
+        body = "\n".join(reversed(kept))
+        sess.summary = marker + ("\n" + body if body else "")
+    else:
+        body = "\n".join(kept)
+        sess.summary = body + ("\n" + marker if body else marker)
+
 
 def archive_session_summary(session_id: int, user_id: int, summary: str,
                             ended_at: datetime,
                             factory: EngineFactory | None = None) -> None:
-    """写入会话归档摘要与归档边界（B2-6）。
+    """写入会话归档摘要与归档边界（B2-6；G-24 改为前置合并）。
 
     ended_at 语义 = 归档边界（保留窗口最早一条消息的时间），非会话终止；
-    归属校验同 _owned_session（B1-2）。
+    归属校验同 _owned_session（B1-2）。G-24：已有 summary（如保留策略
+    归档摘要/说明）时新摘要插在既有内容之前，归档说明条目原样保留——
+    归档后新消息再触发预算裁剪不得冲掉归档摘要。
     """
     with session_scope(factory=factory) as s:
         sess = _owned_session(s, session_id, user_id)
-        sess.summary = summary
+        # G-24 前置合并：新摘要插在既有内容（含归档说明）之前；超限
+        # 时优先保留本条最新预算窗口（keep_newest_tail=False，R-2C-02）
+        _write_summary_entries(sess, [summary] + ([sess.summary]
+                                                  if sess.summary else []),
+                               keep_newest_tail=False)
         sess.ended_at = ended_at
 
 
@@ -1315,3 +1386,216 @@ def consume_password_reset(token_hash: str, now: datetime | None = None,
             return None
         row.used_at = now
         return row.user_id
+
+
+# ---------------------------------------------------------------------------
+# 上线门禁第 1 批（docs/上线门禁方案设计.md §5，G-02/G-06/G-11/G-19/G-28/G-31）
+# 数据保留与维护任务（系统级按时间扫描，无 user_id——隔离审计白名单登记）
+# ---------------------------------------------------------------------------
+
+# 消息明细保留期（天）：会话闲置或关闭超过该期限 → 归档清理消息明细，
+# 保留会话壳 + 最新归档窗口摘要（隐私政策随本变更升版，G-18）。
+MESSAGE_RETENTION_DAYS = 180
+
+# 归档分页大小（每页一个独立事务，G-28：缩短事务、失败重入续跑）
+ARCHIVE_PAGE_SIZE = 500
+
+# refresh 令牌行保留期（天）：过期/吊销后再保留该窗口供重用检测审计，
+# 窗口外物理删除（G-11：replaced_by 链 ON DELETE SET NULL，删除顺序不敏感）
+REFRESH_TOKEN_RETENTION_DAYS = 7
+
+# password_resets 保留期（天）：至 expires_at 后再留 1 天，之后物理删除
+PASSWORD_RESET_RETENTION_DAYS = 1
+
+
+def purge_expired_password_resets(now: datetime | None = None,
+                                  factory: EngineFactory | None = None
+                                  ) -> int:
+    """物理删除 expires_at 已过且超过 1 天宽限的找回密码令牌（§5.1）。
+
+    返回删除行数；可反复安全调用（调度由部署侧负责，Z4）。
+    """
+    now = now or _utcnow()
+    with session_scope(factory=factory) as s:
+        result = s.execute(delete(PasswordReset).where(
+            PasswordReset.expires_at
+            < now - timedelta(days=PASSWORD_RESET_RETENTION_DAYS)))
+        return result.rowcount or 0
+
+
+def purge_expired_refresh_tokens(now: datetime | None = None,
+                                 factory: EngineFactory | None = None
+                                 ) -> int:
+    """物理删除"过期/吊销后超 7 天保留窗口"的 refresh 令牌行（§5.1，G-11）。
+
+    判定基准 = COALESCE(revoked_at, expires_at)（R-2C-04）：已吊销的按
+    吊销时刻起算，未吊销的按过期时刻起算，两者取较早者 + 7 天窗口外
+    物理删除——早期吊销的令牌不必等到原有效期结束再留 7 天。
+    重用检测依赖 revoked_at 非空判定，该判定窗口由有效期 + 7 天覆盖；
+    replaced_by 链已 ON DELETE SET NULL，链上旧行随删随断、无 FK 冲突。
+    """
+    now = now or _utcnow()
+    with session_scope(factory=factory) as s:
+        result = s.execute(delete(RefreshToken).where(
+            func.coalesce(RefreshToken.revoked_at, RefreshToken.expires_at)
+            < now - timedelta(days=REFRESH_TOKEN_RETENTION_DAYS)))
+        return result.rowcount or 0
+
+
+def _select_stale_session_ids(s, cutoff: datetime) -> list[int]:
+    """归档候选：archived_at IS NULL 且满足关闭/闲置分支之一（G-19/G-31）。
+
+    分支 1（已关闭超期）：closed_at IS NOT NULL AND closed_at < cutoff；
+    分支 2（闲置）：COALESCE(max(messages.created_at), started_at) < cutoff
+    （从未有消息的闲会话按 started_at 判定——可归档，不再"NULL 永不清理"）。
+    活跃定义自洽：append_message 会同时清 closed_at/archived_at，
+    "180 天内有消息"的会话两个分支都不会命中。
+    """
+    latest_msg = (select(func.max(Message.created_at))
+                  .where(Message.session_id == ConversationSession.id)
+                  .scalar_subquery())
+    return list(s.execute(
+        select(ConversationSession.id)
+        .where(ConversationSession.archived_at.is_(None),
+               or_(and_(ConversationSession.closed_at.is_not(None),
+                        ConversationSession.closed_at < cutoff),
+                   func.coalesce(latest_msg, ConversationSession.started_at)
+                   < cutoff))
+        .order_by(ConversationSession.id)).scalars().all())
+
+
+def _build_archive_digest(page: list[Message]) -> str:
+    """归档内容摘要（确定性）：角色分布 + 首/末条消息摘录——
+    格式与 get_context 的 token 预算摘要同口径（G-19/G-24）。"""
+    role_counts: dict[str, int] = {}
+    for m in page:
+        role_counts[m.role] = role_counts.get(m.role, 0) + 1
+    first_excerpt = (page[0].content or "")[:40]
+    last_excerpt = (page[-1].content or "")[:40]
+    return (f"已归档清理 {len(page)} 条消息明细（角色分布 {role_counts}）。"
+            f"首条摘录：{first_excerpt}……；末条摘录：{last_excerpt}……")
+
+
+def _archive_session_messages(session_id: int, now: datetime,
+                              factory: EngineFactory | None,
+                              page_size: int = ARCHIVE_PAGE_SIZE
+                              ) -> tuple[int, bool]:
+    """归档单个会话的消息明细，逐页独立事务（G-28）+ 归档水位线（R-2C-01）。
+
+    水位线：归档开始时锁定会话行并取当前最大消息 id（watermark），
+    只删 `id <= watermark` 的消息——归档期间新来的消息（append_message
+    已同时清零 archived_at/closed_at 重新激活）绝不进入删除页，也不会
+    被收尾置位覆盖（G-31：活跃会话不得归档）。候选选出后到本事务前
+    的窗口同样在此重新校验归档条件（R-2C-09）：行锁串行化并发
+    append，条件不满足（新消息已激活会话）直接退出，本轮不删不置位。
+
+    每页内先写摘要条目（内容摘要在前、清理说明在后）、再删该页消息，
+    同页同事务原子；中途失败重跑时未处理页续跑、已处理页天然跳过
+    （消息已删）。全部页处理完后置 archived_at = now（G-31 幂等标记）：
+    收尾事务锁会话行并确认水位线之后无新消息才置位，否则保留
+    archived_at = NULL 交下一周期。
+
+    返回 (删除消息总数, 是否完成归档置位)。
+    """
+    cutoff = now - timedelta(days=MESSAGE_RETENTION_DAYS)
+    # 1) 水位线事务：锁会话行（串行并发归档工作者）；重新校验归档
+    #    条件（R-2C-09，与 _select_stale_session_ids 同口径）——候选
+    #    选出后、本事务前的新消息已把会话重新激活，不得进入归档；
+    #    通过则取最大消息 id 作水位线
+    with session_scope(factory=factory) as s:
+        sess = s.execute(
+            select(ConversationSession)
+            .where(ConversationSession.id == session_id)
+            .with_for_update()).scalar_one_or_none()
+        if sess is None or sess.archived_at is not None:
+            return 0, False
+        latest = s.execute(
+            select(func.max(Message.created_at)).where(
+                Message.session_id == session_id)).scalar()
+        active_at = latest or sess.started_at
+        stale = ((sess.closed_at is not None
+                  and sess.closed_at < cutoff) or active_at < cutoff)
+        if not stale:
+            return 0, False
+        watermark = s.execute(
+            select(func.max(Message.id)).where(
+                Message.session_id == session_id)).scalar()
+
+    # 2) 逐页事务：只处理水位线之前（含）的消息
+    deleted = 0
+    if watermark is not None:
+        while True:
+            with session_scope(factory=factory) as s:
+                page = s.execute(
+                    select(Message)
+                    .where(Message.session_id == session_id,
+                           Message.id <= watermark)
+                    .order_by(Message.id)
+                    .limit(page_size)).scalars().all()
+                if not page:
+                    break  # 水位线前的消息已全部处理完毕
+                digest = _build_archive_digest(page)
+                note = (f"[归档 {now:%Y-%m-%d} UTC] 已清理"
+                        f" {len(page)} 条消息明细")
+                sess = s.get(ConversationSession, session_id)
+                # 既有条目在前、新条目追加在后（G-19：内容摘要在前、
+                # 清理说明在后）
+                _write_summary_entries(sess, ([sess.summary]
+                                              if sess.summary else [])
+                                     + [digest, note])
+                for m in page:
+                    s.delete(m)
+                deleted += len(page)
+
+    # 3) 收尾事务：锁会话行，水位线之后无新消息才置 archived_at
+    with session_scope(factory=factory) as s:
+        sess = s.execute(
+            select(ConversationSession)
+            .where(ConversationSession.id == session_id)
+            .with_for_update()).scalar_one()
+        newer = select(func.count()).select_from(Message).where(
+            Message.session_id == session_id)
+        if watermark is not None:
+            newer = newer.where(Message.id > watermark)
+        if s.execute(newer).scalar() == 0:
+            sess.archived_at = now
+            return deleted, True
+        return deleted, False
+
+
+def archive_stale_sessions(now: datetime | None = None,
+                           factory: EngineFactory | None = None,
+                           page_size: int = ARCHIVE_PAGE_SIZE) -> dict:
+    """归档到期会话（§5.2/G-19/G-28/G-31，Z4 调度挂接点）。
+
+    归档条件：archived_at IS NULL 且（已关闭超 180 天 / 闲置超 180 天，
+    口径见 _select_stale_session_ids）。动作：逐页生成确定性内容摘要 +
+    清理说明追加进 summary，物理删除消息明细，完成后置 archived_at。
+    幂等可重入：已归档会话不再被选中，重复调度零追加零计数；中途失败
+    重跑只续未处理页。
+
+    维护角色约束（G-05/R-2C-10）：入口执行前经 _assert_maintenance_role
+    校验（与 run_maintenance 同一守卫，直接调 repository 也不出"归档完成
+    但消息未删"的假成功；仅 PG 生效，SQLite 无 RLS 跳过）——非 owner 且
+    无 BYPASSRLS 的角色 fail-loud 拒绝（MaintenanceRoleError）。
+    返回 {"archived_sessions": N, "deleted_messages": M, "sessions": [...]}。
+    """
+    from maintenance.runner import _assert_maintenance_role
+    now = now or _utcnow()
+    cutoff = now - timedelta(days=MESSAGE_RETENTION_DAYS)
+    with session_scope(factory=factory) as s:
+        _assert_maintenance_role(s)
+    with session_scope(factory=factory) as s:
+        candidates = _select_stale_session_ids(s, cutoff)
+    archived = 0
+    deleted_messages = 0
+    detail: list[dict] = []
+    for sid in candidates:
+        deleted, done = _archive_session_messages(sid, now, factory, page_size)
+        deleted_messages += deleted
+        if done:
+            archived += 1
+        detail.append({"session_id": sid, "deleted_messages": deleted,
+                       "archived": done})
+    return {"archived_sessions": archived,
+            "deleted_messages": deleted_messages, "sessions": detail}

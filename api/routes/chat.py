@@ -101,6 +101,19 @@ async def cancel_session(session_id: int, request: Request,
     return Response(status_code=204)
 
 
+@router.post("/{session_id}/close", status_code=204,
+             dependencies=[Depends(rate_limit("api"))])
+def close_chat_session(session_id: int,
+                       user=Depends(rls_context),
+                       factory: EngineFactory | None = Depends(get_factory)):
+    """显式关闭会话（上线门禁 G-02/G-19）：写 closed_at（真正关闭时间），
+    超 MESSAGE_RETENTION_DAYS 后由维护任务按关闭口径归档。归属校验走
+    storage 层 _owned_session 同款口径——他人会话/不存在统一 404 不枚举；
+    重复关闭幂等（刷新关闭时间）。"""
+    repo.close_session(session_id, user.id, factory=factory)
+    return Response(status_code=204)
+
+
 @router.get("/sessions", dependencies=[Depends(rate_limit("api"))])  # R-2B-34
 def list_sessions(user=Depends(rls_context),
                   factory: EngineFactory | None = Depends(get_factory)):

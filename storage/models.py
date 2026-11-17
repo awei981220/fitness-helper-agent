@@ -181,6 +181,10 @@ class ConversationSession(Base):
         ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     started_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime)
+    closed_at: Mapped[datetime | None] = mapped_column(
+        DateTime)  # 上线门禁 G-02：会话真正关闭时间（用户显式关闭）
+    archived_at: Mapped[datetime | None] = mapped_column(
+        DateTime)  # 上线门禁 G-31：归档完成标记（幂等性前提）
     summary: Mapped[str | None] = mapped_column(Text)
 
 
@@ -302,7 +306,8 @@ class RefreshToken(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime)
     replaced_by: Mapped[int | None] = mapped_column(
-        ForeignKey("refresh_tokens.id"))
+        # 上线门禁 G-11：ON DELETE SET NULL——链式物理删除不再 FK 冲突
+        ForeignKey("refresh_tokens.id", ondelete="SET NULL"))
     user_agent: Mapped[str | None] = mapped_column(String(128))
 
 

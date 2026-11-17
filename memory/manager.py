@@ -192,8 +192,16 @@ class MemoryManager:
                 f"已按 token 预算归档较早的 {dropped} 条消息"
                 f"（角色分布 {role_counts}）。"
                 f"首条摘录：{first_excerpt}……；末条摘录：{last_excerpt}……")
-            repo.archive_session_summary(session_id, user_id, summary,
-                                         boundary, factory=self._factory)
+            # G-24 前置合并 + B2-6 重放幂等兼顾：既有 summary 已以本条
+            # 摘要开头（同裁剪集合的重放，或其后已追加归档说明）时跳过
+            # 写入——不重复追加；新窗口（裁剪集合不同）则前置合并且
+            # 归档说明条目原样保留在后。
+            existing = repo.get_session_summary(session_id, user_id,
+                                                factory=self._factory)
+            if existing is None or not (existing == summary
+                                        or existing.startswith(summary)):
+                repo.archive_session_summary(session_id, user_id, summary,
+                                             boundary, factory=self._factory)
         return [{"role": m["role"], "content": m["content"]}
                 for m in kept]
 
