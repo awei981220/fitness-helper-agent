@@ -3,11 +3,14 @@
 用法（部署侧 cron 每日调用，如 04:07——避开整点/半点）：
     BACKUP_DB_URL=postgresql+psycopg://maint:***@host/db \
         python scripts/maintenance.py
+    # 或显式指定目标库（灾难恢复 runbook §4 第 5 步/R-4A-01——
+    # 覆盖 BACKUP_DB_URL 环境，杜绝误连生产库）：
+    python scripts/maintenance.py --url postgresql+psycopg://maint@新库
 
-连接来源（G-05/R-2C-03）：优先环境变量 BACKUP_DB_URL（维护专用角色，
-owner 或 BYPASSRLS；独立工厂、不与应用角色引擎混用），缺省回退
-DATABASE_URL。运行期会校验维护角色合规（非 owner 且无 BYPASSRLS
-fail-loud 拒绝，exit 1）。
+连接来源（G-05/R-2C-03）：`--url` 显式参数优先；否则环境变量
+BACKUP_DB_URL（维护专用角色，owner 或 BYPASSRLS；独立工厂、不与
+应用角色引擎混用），缺省回退 DATABASE_URL。运行期会校验维护角色
+合规（非 owner 且无 BYPASSRLS fail-loud 拒绝，exit 1）。
 
 输出：stdout 打印结构化 JSON 汇总（每项 status/rows/error，附
 archive_stale_sessions 明细）；exit code 契约：0 全部成功 / 1 有任务
@@ -16,6 +19,7 @@ archive_stale_sessions 明细）；exit code 契约：0 全部成功 / 1 有任�
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -28,9 +32,14 @@ from maintenance import (  # noqa: E402
 )
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(add_help=False)
+    # R-4A-01：显式目标库，覆盖 BACKUP_DB_URL 环境（灾难恢复
+    # runbook 在新恢复库重放维护时使用，防误连生产库）
+    parser.add_argument("--url", default=None)
+    args = parser.parse_args([] if argv is None else argv)
     try:
-        report = run_maintenance()
+        report = run_maintenance(url=args.url)
     except MaintenanceLockError as exc:
         print(json.dumps({"exit_code": 2, "error": str(exc)},
                          ensure_ascii=False, indent=2))
@@ -45,4 +54,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

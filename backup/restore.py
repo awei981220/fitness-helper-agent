@@ -59,8 +59,15 @@ def _load_manifest(artifact_path: str) -> dict:
     sidecar = artifact_path + ".manifest.json"
     if not os.path.exists(sidecar):
         raise RestoreError(f"备份产物缺少 manifest sidecar: {sidecar}")
-    with open(sidecar, encoding="utf-8") as f:
-        return json.load(f)
+    try:
+        with open(sidecar, encoding="utf-8") as f:
+            return json.load(f)
+    except json.JSONDecodeError as e:
+        raise RestoreError(
+            f"manifest sidecar 损坏（非合法 JSON，G-03）: {sidecar}: {e}"
+        ) from e
+    except OSError as e:
+        raise RestoreError(f"manifest sidecar 不可读: {sidecar}: {e}") from e
 
 
 def find_latest_artifact(settings: BackupSettings) -> str:
