@@ -285,13 +285,16 @@ class TestRehashTiming(SecretTestBase):
         """R-2D-03：G-12 验收路径——登录路由端到端 rehash 落库。"""
         from argon2 import PasswordHasher
         from fastapi.testclient import TestClient
+        from agent.llm import ScriptedLLM
         from api.main import create_app
         weak = PasswordHasher(time_cost=1, memory_cost=8192, parallelism=1)
         old_hash = weak.hash("password-123")
         repo.create_user("alice", password_hash=old_hash,
                          timezone="Asia/Shanghai")
+        # R-LLM-03：注入 ScriptedLLM，避免 .env 真 key 装配真实适配器
         client = TestClient(create_app(settings=_settings_with(
-            [{"kid": "k1", "secret": _S1, "active": True}])))
+            [{"kid": "k1", "secret": _S1, "active": True}]),
+            llm=ScriptedLLM()))
         ok = client.post("/api/v1/auth/login",
                          json={"username": "alice",
                                "password": "password-123"})
@@ -312,11 +315,14 @@ class TestRehashTiming(SecretTestBase):
     def test_corrupted_hash_login_401_not_500(self):
         """R-2D-05：损坏哈希按认证失败处理（401），不打 500、不改哈希。"""
         from fastapi.testclient import TestClient
+        from agent.llm import ScriptedLLM
         from api.main import create_app
         repo.create_user("alice", password_hash="not-a-valid-argon2-hash",
                          timezone="Asia/Shanghai")
+        # R-LLM-03：注入 ScriptedLLM，避免 .env 真 key 装配真实适配器
         client = TestClient(create_app(settings=_settings_with(
-            [{"kid": "k1", "secret": _S1, "active": True}])))
+            [{"kid": "k1", "secret": _S1, "active": True}]),
+            llm=ScriptedLLM()))
         r = client.post("/api/v1/auth/login",
                         json={"username": "alice", "password": "password-123"})
         self.assertEqual(r.status_code, 401, r.text)

@@ -29,6 +29,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # 支持单模�
 
 from fastapi.testclient import TestClient
 
+from agent.llm import ScriptedLLM
 from agent.safety import assess_and_record
 from api.config import ApiSettings
 from api.main import create_app
@@ -99,7 +100,10 @@ class ApiTestBase(unittest.TestCase):
         os.environ["DATABASE_URL"] = f"sqlite:///{self.tmp.name}"
         reset_engine()
         init_db()
-        self.client = TestClient(create_app(settings=_settings()))
+        # R-LLM-03：显式注入 ScriptedLLM，避免本机 .env 有真 key 时
+        # 装配真实适配器去调外部 API
+        self.client = TestClient(create_app(settings=_settings(),
+                                            llm=ScriptedLLM()))
 
     def tearDown(self):
         reset_engine()
@@ -428,7 +432,7 @@ class TestRateLimit(ApiTestBase):
     def test_auth_rate_limit_returns_429(self):
         self.register("alice")
         limited = TestClient(create_app(settings=_settings(
-            auth_rate_limit_max_requests=2)))
+            auth_rate_limit_max_requests=2), llm=ScriptedLLM()))
         for i in range(2):
             r = limited.post("/api/v1/auth/login",
                              json={"username": "alice",
@@ -641,7 +645,7 @@ class TestMemoryCreate(ApiTestBase):
         tokens = self.register("alice")  # 注册请求也占 api 限流计数，
         # 放在默认客户端，受限客户端只数 create 自身
         limited = TestClient(create_app(settings=_settings(
-            rate_limit_max_requests=2)))
+            rate_limit_max_requests=2), llm=ScriptedLLM()))
         headers = {"Authorization": f"Bearer {tokens['access_token']}"}
         for i in range(2):
             r = limited.post("/api/v1/memories", headers=headers,
@@ -664,7 +668,8 @@ class TestMemoryCreate(ApiTestBase):
         barrier = threading.Barrier(2)
 
         def worker():
-            client = TestClient(create_app(settings=_settings()))
+            client = TestClient(create_app(settings=_settings(),
+                                           llm=ScriptedLLM()))
             barrier.wait(timeout=10)
             results.append(client.post("/api/v1/memories", headers=headers,
                                        json=payload))

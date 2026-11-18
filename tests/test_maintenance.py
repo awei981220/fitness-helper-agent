@@ -38,6 +38,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+from agent.llm import ScriptedLLM  # noqa: E402
 from api.main import create_app  # noqa: E402
 from api.privacy import (  # noqa: E402
     MESSAGE_RETENTION_CLAUSE, MESSAGE_RETENTION_DAYS, PRIVACY_POLICY_VERSION,
@@ -710,7 +711,7 @@ class TestPrivacyPolicyVisible(MaintenanceTestBase):
         self.assertIn("账号删除", MESSAGE_RETENTION_CLAUSE)
 
     def test_account_info_contains_message_retention_days(self):
-        client = TestClient(create_app(settings=_settings()))
+        client = TestClient(create_app(settings=_settings(), llm=ScriptedLLM()))
         r = client.post("/api/v1/auth/register",
                         json={"username": "alice",
                               "password": "password-123"})
@@ -725,7 +726,7 @@ class TestPrivacyPolicyVisible(MaintenanceTestBase):
         """R-2C-06：账户响应带 privacy_policy_version 与 consent_up_to_date，
 
         consent 端点只接受当前政策版本（旧/未知版本 422）。"""
-        client = TestClient(create_app(settings=_settings()))
+        client = TestClient(create_app(settings=_settings(), llm=ScriptedLLM()))
         r = client.post("/api/v1/auth/register",
                         json={"username": "alice",
                               "password": "password-123"})
@@ -753,7 +754,7 @@ class TestPrivacyPolicyVisible(MaintenanceTestBase):
 
 class TestCloseEndpoint(MaintenanceTestBase):
     def _client_with_auth(self):
-        client = TestClient(create_app(settings=_settings()))
+        client = TestClient(create_app(settings=_settings(), llm=ScriptedLLM()))
         r = client.post("/api/v1/auth/register",
                         json={"username": "alice",
                               "password": "password-123"})
@@ -784,7 +785,7 @@ class TestCloseEndpoint(MaintenanceTestBase):
                          "他人会话与不存在统一文案，防枚举（G-19）")
 
     def _bob_token(self) -> str:
-        client = TestClient(create_app(settings=_settings()))
+        client = TestClient(create_app(settings=_settings(), llm=ScriptedLLM()))
         r = client.post("/api/v1/auth/register",
                         json={"username": "bob", "password": "password-123"})
         self.assertEqual(r.status_code, 200, r.text)

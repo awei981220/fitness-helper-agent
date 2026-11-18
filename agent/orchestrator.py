@@ -37,7 +37,10 @@ from agent.events import (
     ToolResultEvent, ToolStartEvent,
 )
 from agent.intake import IntakeStateMachine
-from agent.llm import LLMPort
+from agent.llm import (
+    LLMAuthenticationError, LLMBudgetExceededError, LLMPort,
+    LLMRateLimitedError, LLMUnavailableError,
+)
 from agent.prompts import CHAT_SYSTEM, MEMORY_BLOCK_NOTE, PLAN_SYSTEM, REWRITE_SUFFIX
 
 logger = logging.getLogger(__name__)
@@ -153,6 +156,24 @@ class FitnessAgent:
                     yield ev
         except _Cancelled:
             yield CancelledEvent(trace_id=trace_id)
+        except LLMRateLimitedError as e:
+            # R-LLM-05：LLM 类型化错误映射为可行动事件码，
+            # 前端按码分支（429 稍后重试/配置错误找运营/预算找发起人）
+            yield ErrorEvent(code="llm_rate_limited", message=str(e),
+                             trace_id=trace_id)
+            yield DoneEvent(finish_reason="error", trace_id=trace_id)
+        except LLMUnavailableError as e:
+            yield ErrorEvent(code="llm_unavailable", message=str(e),
+                             trace_id=trace_id)
+            yield DoneEvent(finish_reason="error", trace_id=trace_id)
+        except LLMAuthenticationError as e:
+            yield ErrorEvent(code="llm_auth_error", message=str(e),
+                             trace_id=trace_id)
+            yield DoneEvent(finish_reason="error", trace_id=trace_id)
+        except LLMBudgetExceededError as e:
+            yield ErrorEvent(code="llm_budget_exceeded", message=str(e),
+                             trace_id=trace_id)
+            yield DoneEvent(finish_reason="error", trace_id=trace_id)
         except Exception as e:  # noqa: BLE001——编排层统一收口为 error 事件
             yield ErrorEvent(code="internal_error", message=str(e),
                              trace_id=trace_id)

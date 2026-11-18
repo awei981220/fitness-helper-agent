@@ -12,6 +12,10 @@ from dotenv import load_dotenv  # R-2B-28：与 storage/engine 对齐 .env 加�
 
 from api.secrets import SecretConfigError, SecretStore
 
+# R-LLM-14：应用版本单一事实源——FastAPI 元数据与 /healthz
+# 均从这里取，避免两处漂移
+APP_VERSION = "1.0.0-rc"
+
 
 @dataclass(frozen=True)
 class ApiSettings:

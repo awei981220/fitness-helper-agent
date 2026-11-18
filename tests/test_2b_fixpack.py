@@ -111,6 +111,10 @@ class FixpackTestBase(unittest.TestCase):
 
     def make_client(self, llm: ScriptedLLM | None = None,
                     **settings_overrides) -> TestClient:
+        # R-LLM-03：缺省注入 ScriptedLLM，避免本机 .env 有真 key 时
+        # create_app 按环境变量装配真实适配器去调外部 API
+        if llm is None:
+            llm = ScriptedLLM()
         self.client = TestClient(create_app(
             settings=_settings(**settings_overrides), llm=llm))
         return self.client
