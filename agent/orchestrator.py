@@ -41,7 +41,10 @@ from agent.llm import (
     LLMAuthenticationError, LLMBudgetExceededError, LLMPort,
     LLMRateLimitedError, LLMUnavailableError,
 )
-from agent.prompts import CHAT_SYSTEM, MEMORY_BLOCK_NOTE, PLAN_SYSTEM, REWRITE_SUFFIX
+from agent.prompts import (
+    CANONICAL_DISCLAIMER, CHAT_SYSTEM, MEMORY_BLOCK_NOTE, PLAN_SYSTEM,
+    REWRITE_SUFFIX,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -335,17 +338,28 @@ class FitnessAgent:
         draft = await self._llm.complete(
             system, [{"role": "user", "content": user_content}],
             context=context)
+        # ⑤走查实证（staging 真实 MiniMax-M3）：模型系统性漏带免责
+        # 声明——缺标记属文案遗漏而非内容违规，确定性代码直接补齐
+        # （合规由代码收口，与 Z 架构一致），不构成重写/拒答理由；
+        # 免责声明被反向声明否定不属于本分支，仍为硬失败。
         failures = guard.validate_output(draft, allowed)
-        if not failures:
+        hard = [f for f in failures if not f.startswith("缺少免责声明")]
+        if not hard:
+            if failures:
+                draft = draft.rstrip() + "\n\n" + CANONICAL_DISCLAIMER
             return draft, ""
         rewrite = (draft + "\n\n"
-                   + REWRITE_SUFFIX.format(reasons="；".join(failures)))
+                   + REWRITE_SUFFIX.format(reasons="；".join(hard)))
         draft2 = await self._llm.complete(
             system, [{"role": "user", "content": rewrite}], context=context)
         failures2 = guard.validate_output(draft2, allowed)
-        if not failures2:
+        hard2 = [f for f in failures2
+                 if not f.startswith("缺少免责声明")]
+        if not hard2:
+            if failures2:
+                draft2 = draft2.rstrip() + "\n\n" + CANONICAL_DISCLAIMER
             return draft2, ""
-        return None, "；".join(failures2)
+        return None, "；".join(hard2)
 
     async def _generate_plan(self, user_id, session_id, text, profile,
                              facts, assessed, trace_id, key):
@@ -445,10 +459,17 @@ class FitnessAgent:
             response = await self._llm.complete(system, messages,
                                                 context=context)
             failures = guard.validate_output(response, allowed)
-            if not failures:
+            # 与 _generate_with_guard 同口径（⑤走查实证）：缺免责声明
+            # 不构成重写/拒答理由，确定性补齐；硬失败才重写一次。
+            hard = [f for f in failures
+                    if not f.startswith("缺少免责声明")]
+            if not hard:
+                if failures:
+                    response = (response.rstrip() + "\n\n"
+                                + CANONICAL_DISCLAIMER)
                 draft, failure = response, ""
                 break
-            failure = "；".join(failures)
+            failure = "；".join(hard)
             messages = messages + [
                 {"role": "assistant", "content": response},
                 {"role": "user",

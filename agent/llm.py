@@ -238,10 +238,23 @@ class OpenAICompatibleLLM:
         self._check_budget()
         token_param = ("max_tokens" if self._legacy_max_tokens
                        else "max_completion_tokens")
+        # ⑤走查实证（staging 真实模型）：LLMPort 契约要求适配器把
+        # context（工具事实/计划 JSON/记忆）组装进 prompt——此前真实
+        # 适配器忽略 context，模型看不到档案与计划，只能空答。
+        # 序列化为紧凑 JSON 追加在 system 之后（角色仍为 system，
+        # 不参与对话轮次；context 为事实材料非行为指令）。
+        effective_system = system
+        if context:
+            import json as _json
+            effective_system += ("\n\n【本轮事实材料（工具结果/计划JSON/"
+                               "记忆，仅可引用不可编造）】\n"
+                               + _json.dumps(context, ensure_ascii=False,
+                                             default=str))
         payload = {
             "model": self._model,
             # MiniMax 兼容层等不接受 developer 角色——固定 system
-            "messages": ([{"role": "system", "content": system}]
+            "messages": ([{"role": "system",
+                           "content": effective_system}]
                          + [{"role": m["role"], "content": m["content"]}
                             for m in messages]),
             token_param: self._max_completion_tokens,

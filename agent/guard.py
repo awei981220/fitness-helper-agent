@@ -100,6 +100,12 @@ def validate_output(text: str, allowed: set[float],
                     *, require_disclaimer: bool = True) -> list[str]:
     """返回失败原因列表（空 = 通过）。"""
     failures: list[str] = []
+    # ⑤走查实证（staging 真实 MiniMax-M3）：模型可能把全部回答放进
+    # 思考块导致剥除后为空——空输出直接判失败，触发重写/拒答，
+    # 不得把"仅免责声明"的空文案发给用户
+    if not text.strip():
+        failures.append("输出为空（模型未给出可见回答）")
+        return failures
     for value in set(extract_numbers(text)):
         if not any(abs(value - ok) < _NUMBER_TOLERANCE for ok in allowed):
             failures.append(f"数字 {value:g} 无工具来源（须来自给定材料）")

@@ -308,6 +308,59 @@ class TestOutputGuard(AgentTestBase):
         self.assertEqual(self.finish(events).finish_reason, "plan")
         self.assertEqual(llm.call_count, 1)
 
+    def test_disclaimer_only_missing_auto_appended(self):
+        # ⑤走查实证（真实 MiniMax-M3 系统性漏标）：纯缺免责声明时
+        # 确定性代码直接补齐放行——不消耗重写次数、不误拒答
+        self.save_valid_profile()
+        body = _plan_text(_valid_profile()).replace(DISCLAIMER, "")
+        llm = ScriptedLLM([body])
+        agent = self.make_agent(llm)
+        events = self.run_agent(agent, "帮我生成计划")
+        done = self.finish(events)
+        self.assertEqual(done.finish_reason, "plan")
+        self.assertEqual(llm.call_count, 1)   # 无重写
+        text = "".join(e.token for e in events
+                       if isinstance(e, TokenEvent))
+        self.assertIn("非医疗建议", text)
+
+    def test_empty_output_rewrites_then_recovers(self):
+        # ⑤走查实证（M3 把全部回答放进思考块 → 剥除后为空）：
+        # 空输出判失败 → 重写一次 → 恢复则放行
+        self.save_valid_profile()
+        llm = ScriptedLLM(["", _plan_text(_valid_profile())])
+        agent = self.make_agent(llm)
+        events = self.run_agent(agent, "帮我生成计划")
+        self.assertEqual(self.finish(events).finish_reason, "plan")
+        self.assertEqual(llm.call_count, 2)
+
+    def test_empty_output_twice_refuses(self):
+        # 空输出两次 → 拒答（不得把仅免责声明的空文案发给用户）
+        self.save_valid_profile()
+        llm = ScriptedLLM(["", ""])
+        agent = self.make_agent(llm)
+        events = self.run_agent(agent, "帮我生成计划")
+        self.assertEqual(self.finish(events).finish_reason, "refused")
+        err = next(e for e in events if isinstance(e, ErrorEvent))
+        self.assertEqual(err.code, "guard_failed")
+
+    def test_disclaimer_missing_not_a_rewrite_reason(self):
+        # 混合失败（数字无来源 + 缺免责声明）：重写只针对硬失败（数字），
+        # 第二轮数字修好但 Disclaimer 仍缺 → 补齐放行，不得误拒答
+        self.save_valid_profile()
+        body = _plan_text(_valid_profile()).replace(DISCLAIMER, "")
+        llm = ScriptedLLM([
+            "每周吃 99999 克蛋白质",   # 第 1 次：数字无来源 + 缺免责
+            body,                     # 第 2 次：数字合规，仅缺免责
+        ])
+        agent = self.make_agent(llm)
+        events = self.run_agent(agent, "帮我生成计划")
+        done = self.finish(events)
+        self.assertEqual(done.finish_reason, "plan")
+        self.assertEqual(llm.call_count, 2)
+        text = "".join(e.token for e in events
+                       if isinstance(e, TokenEvent))
+        self.assertIn("非医疗建议", text)
+
 
 class TestCancellation(AgentTestBase):
     def test_cancel_during_run_emits_cancelled(self):

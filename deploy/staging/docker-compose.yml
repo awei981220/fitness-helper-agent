@@ -35,6 +35,12 @@ services:
       AGENT_LLM_REQUIRED: "1"      # R-LLM-13：显式声明真实 LLM 必需
       DATABASE_URL: postgresql+psycopg://fitness:${STAGING_PG_PASSWORD}@db:5432/fitness
       CORS_ORIGINS: http://localhost:8080   # 同源反代下仅本站来源
+      # 本机网络环境 workaround：WSL 容器 TLS 出站被宿主过滤器重置，
+      # 经宿主 scripts/staging_tls_proxy.py 出网（生产无此问题）。
+      # 代理未运行时容器内直接外连也保留为回退（NO_PROXY 先匹配内网）。
+      HTTPS_PROXY: http://host.docker.internal:8899
+      HTTP_PROXY: http://host.docker.internal:8899
+      NO_PROXY: localhost,127.0.0.1,db,*.local
     depends_on:
       db:
         condition: service_healthy
@@ -48,6 +54,9 @@ services:
     build:
       context: ../..
       dockerfile: deploy/staging/Dockerfile.web
+      # 前端在镜像内构建（node 阶段），VITE_API_BASE 缺省 ""
+      # （同源相对路径）；如需直连后端开发调试可传
+      # --build-arg VITE_API_BASE=http://localhost:8000
     ports:
       - "8080:80"
     depends_on:

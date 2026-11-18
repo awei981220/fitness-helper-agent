@@ -65,6 +65,40 @@ class OpenAICompatTest(unittest.TestCase):
             "system 提示词", [{"role": "user", "content": "你好"}],
             context={"facts": {}}))
 
+    def test_context_serialized_into_system_prompt(self):
+        # ⑤走查实证回归：真实适配器必须把 context（工具事实/计划
+        # JSON/记忆）组装进 prompt，否则模型看不到材料只能空答
+        seen: dict = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            seen["messages"] = body["messages"]
+            return _json_response("ok")
+
+        llm = self.make_llm(handler)
+        asyncio.run(llm.complete(
+            "system 提示词", [{"role": "user", "content": "你好"}],
+            context={"facts": {"bmi": 22.9},
+                     "plan": {"weeks": [{"days": ["深蹲"]}]}}))
+        system_msg = seen["messages"][0]
+        self.assertEqual(system_msg["role"], "system")
+        self.assertIn("【本轮事实材料", system_msg["content"])
+        self.assertIn('"bmi": 22.9', system_msg["content"])
+        self.assertIn("深蹲", system_msg["content"])
+        # 对话轮次不被 context 污染
+        self.assertEqual(len(seen["messages"]), 2)
+
+    def test_context_absent_system_unchanged(self):
+        seen: dict = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen["system"] = json.loads(request.content)["messages"][0]
+            return _json_response("ok")
+
+        asyncio.run(self.make_llm(handler).complete(
+            "纯 system", [{"role": "user", "content": "你好"}]))
+        self.assertEqual(seen["system"]["content"], "纯 system")
+
     def test_success_extracts_content_ignores_reasoning(self):
         def handler(request: httpx.Request) -> httpx.Response:
             body = json.loads(request.content)

@@ -1,9 +1,18 @@
-# 前端镜像：nginx 托管 SPA 静态产物 + 同源反代 /api 与 /healthz。
-# dist/ 由构建前置步骤生成（frontend: npm run build），见
-# deploy/staging/docker-compose.yml 的构建上下文（项目根目录）。
+# 前端镜像：两阶段——
+#  1) node 构建 SPA：VITE_API_BASE 缺省为 ""（同源相对路径，经
+#     nginx 反代到 api，生产/ staging 同构）；开发联调时 vite dev
+#     仍以 VITE_API_BASE=http://localhost:8000 直连后端。
+#  2) nginx 托管产物 + 同源反代 /api 与 /healthz。
+FROM node:20-alpine AS build
+WORKDIR /fe
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY frontend/ ./
+ARG VITE_API_BASE=""
+ENV VITE_API_BASE=${VITE_API_BASE}
+RUN npm run build
+
 FROM nginx:1.27-alpine
-
-COPY frontend/dist /usr/share/nginx/html
+COPY --from=build /fe/dist /usr/share/nginx/html
 COPY deploy/staging/nginx.conf /etc/nginx/conf.d/default.conf
-
 EXPOSE 80
