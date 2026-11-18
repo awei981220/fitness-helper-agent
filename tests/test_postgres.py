@@ -1474,6 +1474,35 @@ class TestPgMaintenance(TestPgRLS):
                          [])
 
 
+class TestPgMemoryDedup(PostgresTestBase):
+    """① 记忆写入批：find_active_memory_by_content 的 PG 语义——
+    命中未作废未删除条目；作废/删除后让位（与 SQLite 行为一致）。"""
+
+    def test_find_active_by_content_pg(self):
+        uid = self.make_user("alice")
+        other = self.make_user("bob")
+        entry_id = repo.add_memory_entry(
+            uid, kind="fact", content="每周三练", source="user",
+            factory=self.factory)
+        self.assertEqual(repo.find_active_memory_by_content(
+            uid, "fact", "每周三练", factory=self.factory), entry_id)
+        # 他人同内容不串
+        self.assertIsNone(repo.find_active_memory_by_content(
+            other, "fact", "每周三练", factory=self.factory))
+        # 作废后让位
+        repo.supersede_memory(uid, entry_id, "隔天训练",
+                              factory=self.factory)
+        self.assertIsNone(repo.find_active_memory_by_content(
+            uid, "fact", "每周三练", factory=self.factory))
+        # 删除后让位
+        second = repo.add_memory_entry(
+            uid, kind="fact", content="临时笔记", source="user",
+            factory=self.factory)
+        repo.delete_memory(uid, second, factory=self.factory)
+        self.assertIsNone(repo.find_active_memory_by_content(
+            uid, "fact", "临时笔记", factory=self.factory))
+
+
 
 
 if __name__ == "__main__":

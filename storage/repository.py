@@ -887,6 +887,32 @@ def add_memory_entry(user_id: int, kind: str, content: str,
         return row.id
 
 
+def find_active_memory_by_content(user_id: int, kind: str, content: str,
+                                  factory: EngineFactory | None = None
+                                  ) -> int | None:
+    """① 记忆写入批：按 (用户, kind, 内容) 查仍有效的条目 id（查重用）。
+
+    仅匹配未作废（superseded_by IS NULL）且未删除（deleted_at IS NULL）
+    的条目；无命中返回 None。
+
+    匹配语义（R-M1-03）：精确等值匹配——大小写不折叠、内部空白不
+    规范化（路由层已统一 strip 首尾空白后落库，故首尾空白不构成
+    差异；大小写/内部空白变体或同义表达可各自落库，属设计接受的
+    UX 窗口，重试安全由幂等键保证）。无唯一约束兜底，UX 级尽力
+    查重；并发双写可产生重复记录，属可接受窗口。
+    """
+    with session_scope(factory=factory) as s:
+        row = s.execute(
+            select(MemoryEntry.id)
+            .where(MemoryEntry.user_id == user_id,
+                   MemoryEntry.kind == kind,
+                   MemoryEntry.content == content,
+                   MemoryEntry.superseded_by.is_(None),
+                   MemoryEntry.deleted_at.is_(None))
+            .order_by(MemoryEntry.id.desc())).scalars().first()
+        return row
+
+
 def list_memory_entries(user_id: int, kind: str | None = None,
                         include_superseded: bool = False,
                         include_deleted: bool = False,

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from datetime import date
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -101,3 +102,24 @@ class PlanCreateRequest(BaseModel):
 class ChatRequest(BaseModel):
     session_id: int | None = None
     text: str = Field(min_length=1, max_length=4000)
+
+
+# ---------------------------------------------------------------------------
+# 记忆（① 记忆写入 A：用户显式保存）
+# ---------------------------------------------------------------------------
+
+MEMORY_CONTENT_MAX = 2000  # 与 messages 的 4000 同量级减半：记忆是浓缩事实
+
+
+class MemoryCreateRequest(BaseModel):
+    """用户显式保存长期记忆。
+
+    - kind 白名单与落库 CHECK 约束同口径（repository.VALID_MEMORY_KINDS）；
+    - source 服务端固定 "user"（审计语义不接受客户端输入）；
+    - confidence 服务端固定 1.0（用户显式保存即确证，不参与召回置信游戏）；
+    - 全空白内容在路由层剥离后再判（pydantic 只能拒零长度原始值）。
+    """
+
+    kind: Literal["profile", "fact", "preference"]
+    content: str = Field(min_length=1, max_length=MEMORY_CONTENT_MAX)
+    idempotency_key: str | None = Field(default=None, max_length=64)

@@ -466,5 +466,231 @@ class TestPlanIdempotency(ApiTestBase):
         self.assertNotEqual(r3.json()["plan_id"], plan_id)
 
 
+class TestMemoryCreate(ApiTestBase):
+    """① 记忆写入 A：POST /memories 契约——kind 白名单、长度上限、
+    全空白拒绝、同内容查重 409（按用户+kind 作用域）、幂等键重放、
+    限流、source/confidence 服务端固定、列表/召回即刻可见。"""
+
+    def _create(self, headers, kind="fact", content="偏好早晨空腹训练",
+                **extra):
+        payload = {"kind": kind, "content": content}
+        payload.update(extra)
+        return self.client.post("/api/v1/memories", headers=headers,
+                                json=payload)
+
+    def test_create_201_visible_in_list_and_recall(self):
+        headers = self.auth("alice")
+        r = self._create(headers)
+        self.assertEqual(r.status_code, 201, r.text)
+        entry_id = r.json()["entry_id"]
+        self.assertNotIn("idempotent_replay", r.json())
+
+        items = self.client.get("/api/v1/memories", headers=headers).json()
+        mine = [e for e in items["items"] if e["id"] == entry_id]
+        self.assertEqual(len(mine), 1)
+        self.assertEqual(mine[0]["source"], "user")      # 服务端固定
+        self.assertEqual(mine[0]["confidence"], 1.0)
+        self.assertEqual(mine[0]["kind"], "fact")
+
+        hits = self.client.get("/api/v1/memories/recall?q=空腹",
+                               headers=headers).json()
+        self.assertTrue(any(h["entry_id"] == entry_id for h in hits["items"]))
+
+    def test_kind_whitelist_enforced(self):
+        headers = self.auth("alice")
+        r = self.client.post("/api/v1/memories", headers=headers,
+                             json={"kind": "note", "content": "合法内容"})
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertEqual(r.json()["error"]["code"], "invalid_request")
+
+    def test_content_bounds_and_blank_rejected(self):
+        headers = self.auth("alice")
+        empty = self.client.post("/api/v1/memories", headers=headers,
+                                 json={"kind": "fact", "content": ""})
+        self.assertEqual(empty.status_code, 400, empty.text)
+        blank = self._create(headers, content="   \n\t  ")
+        self.assertEqual(blank.status_code, 422, blank.text)
+        self.assertEqual(blank.json()["error"]["code"], "validation_failed")
+        ok = self._create(headers, content="长" * 2000)
+        self.assertEqual(ok.status_code, 201, ok.text)
+        too_long = self._create(headers, content="长" * 2001)
+        self.assertEqual(too_long.status_code, 400, too_long.text)
+
+    def test_unauthenticated_401(self):
+        r = self.client.post("/api/v1/memories",
+                             json={"kind": "fact", "content": "x"})
+        self.assertEqual(r.status_code, 401, r.text)
+
+    def test_duplicate_content_conflict_per_user_and_kind(self):
+        headers_a = self.auth("alice")
+        headers_b = self.auth("bob")
+        first = self._create(headers_a, content="每周三练")
+        self.assertEqual(first.status_code, 201, first.text)
+
+        dup = self._create(headers_a, content="每周三练")
+        self.assertEqual(dup.status_code, 409, dup.text)
+        self.assertEqual(dup.json()["error"]["code"], "conflict")
+
+        # 不同 kind = 不同事实，不拦截
+        other_kind = self._create(headers_a, kind="preference",
+                                  content="每周三练")
+        self.assertEqual(other_kind.status_code, 201, other_kind.text)
+
+        # 查重按用户隔离：bob 写同内容不受 alice 影响
+        bob_ok = self._create(headers_b, content="每周三练")
+        self.assertEqual(bob_ok.status_code, 201, bob_ok.text)
+
+    def test_duplicate_check_ignores_superseded_and_deleted(self):
+        """已作废/已删除条目不占查重位：留痕行不阻断重新保存。"""
+        headers = self.auth("alice")
+        uid = self._uid("alice")
+        r1 = self._create(headers, content="旧结论：每天跑步")
+        entry_id = r1.json()["entry_id"]
+        repo.supersede_memory(uid, entry_id, "新结论：隔天跑步")
+        again = self._create(headers, content="旧结论：每天跑步")
+        self.assertEqual(again.status_code, 201, again.text)
+
+        r2 = self._create(headers, content="临时笔记")
+        e2 = r2.json()["entry_id"]
+        self.client.delete(f"/api/v1/memories/{e2}", headers=headers)
+        again2 = self._create(headers, content="临时笔记")
+        self.assertEqual(again2.status_code, 201, again2.text)
+
+    def test_idempotency_key_replay_and_mismatch(self):
+        headers = self.auth("alice")
+        payload = {"kind": "fact", "content": "目标体重 70kg"}
+        h = {**headers, "Idempotency-Key": "mem-idem-0001"}
+        r1 = self.client.post("/api/v1/memories", headers=h, json=payload)
+        self.assertEqual(r1.status_code, 201, r1.text)
+        entry_id = r1.json()["entry_id"]
+
+        r2 = self.client.post("/api/v1/memories", headers=h, json=payload)
+        self.assertEqual(r2.status_code, 201, r2.text)
+        self.assertEqual(r2.json()["entry_id"], entry_id)
+        self.assertTrue(r2.json()["idempotent_replay"])
+        # 只落库一条
+        items = self.client.get("/api/v1/memories", headers=headers).json()
+        self.assertEqual(
+            len([e for e in items["items"]
+                 if e["content"] == "目标体重 70kg"]), 1)
+
+        # 同键不同体 = 客户端误用，409（R-2B-31）
+        r3 = self.client.post("/api/v1/memories", headers=h,
+                              json={"kind": "fact",
+                                    "content": "完全不同的内容"})
+        self.assertEqual(r3.status_code, 409, r3.text)
+
+    def test_create_rate_limited(self):
+        tokens = self.register("alice")  # 注册请求也占 api 限流计数，
+        # 放在默认客户端，受限客户端只数 create 自身
+        limited = TestClient(create_app(settings=_settings(
+            rate_limit_max_requests=2)))
+        headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+        for i in range(2):
+            r = limited.post("/api/v1/memories", headers=headers,
+                             json={"kind": "fact", "content": f"内容-{i}"})
+            self.assertEqual(r.status_code, 201, r.text)
+        r = limited.post("/api/v1/memories", headers=headers,
+                         json={"kind": "fact", "content": "第三次"})
+        self.assertEqual(r.status_code, 429, r.text)
+        self.assertEqual(r.json()["error"]["code"], "rate_limited")
+
+    def test_concurrent_same_key_single_row(self):
+        """R-M1-02：per-key 锁串行 check→business→store——并发同键
+        重试只落一条，后到者回放首次响应。"""
+        import threading
+        tokens = self.register("alice")
+        headers = {"Authorization": f"Bearer {tokens['access_token']}",
+                   "Idempotency-Key": "mem-conc-0001"}
+        payload = {"kind": "fact", "content": "并发安全内容"}
+        results: list = []
+        barrier = threading.Barrier(2)
+
+        def worker():
+            client = TestClient(create_app(settings=_settings()))
+            barrier.wait(timeout=10)
+            results.append(client.post("/api/v1/memories", headers=headers,
+                                       json=payload))
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(results), 2)
+        for r in results:
+            self.assertEqual(r.status_code, 201, r.text)
+        entry_ids = {r.json()["entry_id"] for r in results}
+        self.assertEqual(len(entry_ids), 1, f"并发双写: {entry_ids}")
+        items = self.client.get("/api/v1/memories", headers={
+            "Authorization": f"Bearer {tokens['access_token']}"}).json()
+        self.assertEqual(
+            len([e for e in items["items"]
+                 if e["content"] == "并发安全内容"]), 1)
+
+    def test_header_key_too_long_rejected(self):
+        """R-M1-04：Idempotency-Key 头超 64 字符响亮拒绝（防刷内存）。"""
+        tokens = self.register("alice")
+        headers = {"Authorization": f"Bearer {tokens['access_token']}",
+                   "Idempotency-Key": "x" * 65}
+        r = self.client.post("/api/v1/memories", headers=headers,
+                             json={"kind": "fact", "content": "正常内容"})
+        self.assertEqual(r.status_code, 422, r.text)
+        self.assertEqual(r.json()["error"]["code"], "validation_failed")
+
+    def test_key_namespace_isolation(self):
+        """R-M1-01：同 key 在 plans 与 memories 命名空间互不命中。"""
+        headers = TestPlanIdempotency._pass_safety_gate(self, "alice")
+        plan_key = "ns-shared-key-0001"
+        r1 = self.client.post("/api/v1/plans", headers={
+            **headers, "Idempotency-Key": plan_key},
+            json={"plan": _valid_plan()})
+        self.assertEqual(r1.status_code, 201, r1.text)
+        plan_id = r1.json()["plan_id"]
+
+        # memories 用同 key 不同体：不得命中 plans 缓存（不得 409/回放）
+        tokens = self.login("alice")
+        mem_headers = {"Authorization": f"Bearer {tokens['access_token']}",
+                       "Idempotency-Key": plan_key}
+        r2 = self.client.post("/api/v1/memories", headers=mem_headers,
+                              json={"kind": "fact", "content": "与计划无关"})
+        self.assertEqual(r2.status_code, 201, r2.text)
+        self.assertNotEqual(r2.json().get("plan_id"), plan_id)
+        self.assertNotIn("idempotent_replay", r2.json())
+
+        # memories 同 key 同体重放：命中自己的缓存而非 plans 的
+        r3 = self.client.post("/api/v1/memories", headers=mem_headers,
+                              json={"kind": "fact", "content": "与计划无关"})
+        self.assertEqual(r3.status_code, 201, r3.text)
+        self.assertTrue(r3.json()["idempotent_replay"])
+        self.assertEqual(r3.json()["entry_id"], r2.json()["entry_id"])
+
+
+class TestIdempotencyEviction(unittest.TestCase):
+    """R-M1-04：幂等缓存容量治理——过期清理 + LRU 淘汰 + 键长校验。"""
+
+    def test_lru_eviction_when_over_capacity(self):
+        import api.idempotency as idem
+        old_max = idem._CACHE_MAX_ENTRIES
+        idem._CACHE_MAX_ENTRIES = 3
+        try:
+            for i in range(4):
+                idem.idempotency_store(
+                    "test-ns", 999999, f"k{i}", f"f{i}", {"n": i})
+            # 最久未用的 k0 被淘汰，k3 保留
+            self.assertIsNone(idem.idempotency_replay("test-ns", 999999,
+                                                      "k0"))
+            hit = idem.idempotency_replay("test-ns", 999999, "k3")
+            self.assertIsNotNone(hit)
+            self.assertEqual(hit[0], "f3")
+            # 命名空间隔离：其他 namespace 的同名 key 不命中
+            self.assertIsNone(idem.idempotency_replay("other-ns", 999999,
+                                                      "k3"))
+        finally:
+            idem._CACHE_MAX_ENTRIES = old_max
+            for i in range(4):  # 清测试痕迹，防串其他用例
+                idem._idem_cache.pop(("test-ns", 999999, f"k{i}"), None)
+
+
 if __name__ == "__main__":
     unittest.main()

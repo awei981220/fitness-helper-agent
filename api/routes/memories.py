@@ -2,18 +2,27 @@
 
 - GET /memories：列出（默认不含作废/已删除）；
 - GET /memories/recall?q=：检索；
+- POST /memories（① 记忆写入 A）：用户显式保存——kind 白名单 +
+  长度上限（协议层）；全空白拒绝、同内容查重 409、幂等键重放
+  （复用 api.idempotency，同键不同体 409，R-2B-31 同款）；
+  source/confidence 服务端固定（user/1.0，审计语义不接受客户端输入）；
+  归属只取会话 user_id（五道防线 §6.1 item 3），写入后共享快照失效
+  （R-2B-17 模块级缓存，同 DELETE 语义）；
 - DELETE /memories/{id}：墓碑删除（B2-4，跨用户拒绝在仓储层收口）。
 """
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 
 from memory.manager import MemoryManager, recall
 from storage import repository as repo
 from storage.engine import EngineFactory
+from storage.errors import ConflictError, DomainError
 
 from api.deps import get_factory, rate_limit, rls_context
+from api.idempotency import body_fingerprint, idempotency_run
+from api.schemas import MemoryCreateRequest
 
 router = APIRouter(prefix="/memories", tags=["memories"],
                    dependencies=[Depends(rate_limit("api"))])  # R-2B-34
@@ -27,7 +36,7 @@ def list_memories(user=Depends(rls_context),
                                               factory=factory)}
 
 
-@router.get("/recall", dependencies=[Depends(rate_limit("api"))])
+@router.get("/recall")
 def recall_memories(q: str = Query(min_length=1),
                     top_k: int = Query(default=5, ge=1),
                     user=Depends(rls_context),
@@ -37,6 +46,40 @@ def recall_memories(q: str = Query(min_length=1),
                        "content": h.content, "source": h.source,
                        "score": h.score, "confidence": h.confidence}
                       for h in hits]}
+
+
+@router.post("", status_code=201)
+def create_memory(payload: MemoryCreateRequest, request: Request,
+                  user=Depends(rls_context),
+                  factory: EngineFactory | None = Depends(get_factory)):
+    content = payload.content.strip()
+    if not content:
+        raise DomainError("记忆内容不能为空白")
+    key = payload.idempotency_key or request.headers.get("Idempotency-Key")
+    fingerprint = body_fingerprint({"kind": payload.kind,
+                                    "content": content})
+
+    def _business() -> dict:
+        # 同内容查重（UX 防线）：同用户同 kind 同内容的有效条目已存在
+        # 则 409，提示已存在而非静默双写；不同 kind 是不同事实，不互相
+        # 拦截。精确匹配语义（大小写/内部空白不折叠）见
+        # repository.find_active_memory_by_content 注释。
+        existing = repo.find_active_memory_by_content(
+            user.id, payload.kind, content, factory=factory)
+        if existing is not None:
+            raise ConflictError(
+                f"相同内容的记忆已存在（entry_id={existing}），"
+                "请勿重复保存")
+        entry_id = repo.add_memory_entry(user.id, kind=payload.kind,
+                                         content=content, source="user",
+                                         confidence=1.0, factory=factory)
+        # R-2B-17：写入影响 active_memories（在快照内），共享缓存按用户
+        # 失效；跨进程由 5s TTL 兜底（memory/manager.py 模块头注）。
+        MemoryManager().invalidate_user(user.id)
+        return {"entry_id": entry_id}
+
+    # 幂等命名空间 "memories"（R-M1-01）；同键并发串行（R-M1-02）
+    return idempotency_run("memories", user.id, key, fingerprint, _business)
 
 
 @router.delete("/{entry_id}", status_code=204)
