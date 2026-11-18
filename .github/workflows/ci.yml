@@ -1,0 +1,101 @@
+# ③ 批：确定性 API 级 E2E 进 CI（路线图决策 3——唯一门禁）。
+# 后端口径分层：
+#   backend    —— SQLite 全量（unittest discover + lint_docs），E2E 旅程
+#                 显式单跑一步，防止关键用例被 skip 静默吞掉（R-E2E-05）；
+#   backend-pg —— PostgreSQL 16 真实引擎 + age/pg 客户端 +
+#                 TEST_POSTGRES_REQUIRED=1 + TEST_BACKUP_REQUIRED=1，
+#                 跑 PG/备份/迁移/引擎相关子集（R-E2E-01：3A 的 PG/age
+#                 CI 条件在本 job 闭环；多进程用例已知时序抖动，保留
+#                 一次自动重跑并记录，R-E2E-02）；
+# 前端：tsc 严格编译 + 生产构建（无 sourcemap）。浏览器级 E2E
+# 归 staging 冒烟，不在本工作流（R-E2E-04）。
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: 安装依赖
+        run: pip install -r requirements.txt
+      - name: E2E 旅程显式单跑（防静默跳过，R-E2E-05）
+        run: python -m unittest tests.test_e2e_api -v
+      - name: 后端全量回归（SQLite 口径）
+        run: python -m unittest discover -s tests
+      - name: 文档行宽检查
+        run: python scripts/lint_docs.py
+
+  backend-pg:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: fitness_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d fitness_test"
+          --health-interval 2s --health-timeout 3s --health-retries 15
+    env:
+      TEST_POSTGRES_URL: postgresql+psycopg://postgres:postgres@localhost:5432/fitness_test
+      TEST_POSTGRES_REQUIRED: "1"
+      TEST_BACKUP_REQUIRED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: 安装 PG 客户端（pg_dump/pg_restore 供备份端到端）
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client-16
+      - name: 安装 age（G-10 加密备份门禁）
+        run: |
+          curl -sSL -o /tmp/age.tgz \
+            https://github.com/FiloSottile/age/releases/download/v1.1.1/age-v1.1.1-linux-amd64.tar.gz
+          tar -xzf /tmp/age.tgz -C /tmp
+          sudo install -m 0755 /tmp/age/age /tmp/age/age-keygen /usr/local/bin/
+          age --version
+          pg_dump --version
+      - name: 安装依赖
+        run: pip install -r requirements.txt
+      - name: PG 引擎/迁移/并发子集（失败自动重跑一次，R-E2E-02 时序抖动）
+        run: |
+          python -m unittest tests.test_postgres tests.test_engine_factory \
+            tests.test_migrations -v \
+          || (echo "::warning::PG 子集首轮失败，重跑一次（已知 flake）" \
+              && python -m unittest tests.test_postgres \
+                 tests.test_engine_factory tests.test_migrations -v)
+      - name: PG 备份端到端（age + pg_dump/pg_restore，G-10 门禁）
+        run: python -m unittest tests.test_backup -v
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: 安装依赖
+        working-directory: frontend
+        run: npm ci
+      - name: TS 严格编译
+        working-directory: frontend
+        run: npx tsc --noEmit
+      - name: 生产构建
+        working-directory: frontend
+        run: npm run build
