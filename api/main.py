@@ -20,6 +20,7 @@ from storage.engine import EngineFactory
 from api.config import ApiSettings, load_settings
 from api.deps import configure_limiters
 from api.errors import register_exception_handlers
+from api.privacy import PRIVACY_POLICY_VERSION
 from api.routes import account, auth, body, chat, checkins, diet, export
 from api.routes import memories, plans, profile, trends
 
@@ -52,6 +53,9 @@ def create_app(settings: ApiSettings | None = None,
 
     @app.get("/healthz")
     async def healthz() -> dict:
-        return {"status": "ok", "version": "0.6.0"}
+        # R-FE-08：政策版本随健康检查下发，前后端单一事实源
+        # （api.privacy.PRIVACY_POLICY_VERSION），前端不再硬编码
+        return {"status": "ok", "version": "0.6.0",
+                "privacy_policy_version": PRIVACY_POLICY_VERSION}
 
     return app

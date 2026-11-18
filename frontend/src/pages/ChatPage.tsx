@@ -1,0 +1,250 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import { api, streamChat } from "../api/client";
+import type { AgentEvent, ChatSessionInfo } from "../api/types";
+
+interface ChatMessage {
+  role: "user" | "assistant";
+  text: string;
+  /** 工具调用等活动行（tool_start/tool_result 摘要） */
+  activity: string[];
+  /** 流式进行中标记 */
+  streaming?: boolean;
+}
+
+const FINISH_LABEL: Record<string, string> = {
+  plan: "计划已生成", chat: "回答完成", intake_question: "采集提问",
+  intake_retry: "采集重试", refused: "已按安全策略拒绝", error: "出错",
+};
+
+export default function ChatPage() {
+  const [sessions, setSessions] = useState<ChatSessionInfo[]>([]);
+  const [activeSession, setActiveSession] = useState<number | null>(null);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [input, setInput] = useState("");
+  const [streaming, setStreaming] = useState(false);
+  const [lastHeartbeat, setLastHeartbeat] = useState<Date | null>(null);
+  const [finishReason, setFinishReason] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const logRef = useRef<HTMLDivElement | null>(null);
+
+  const loadSessions = useCallback(async () => {
+    try {
+      const data = await api<{ items: ChatSessionInfo[] }>(
+        "/api/v1/chat/sessions");
+      setSessions(data.items);
+    } catch (e) {
+      setError(String(e instanceof Error ? e.message : e));
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSessions();
+  }, [loadSessions]);
+
+  useEffect(() => {
+    logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
+  }, [messages, streaming]);
+
+  const appendActivity = (line: string) => {
+    setMessages((prev) => {
+      const next = [...prev];
+      const last = next[next.length - 1];
+      if (last && last.role === "assistant") {
+        next[next.length - 1] = { ...last, activity: [...last.activity,
+                                                      line] };
+      }
+      return next;
+    });
+  };
+
+  const onEvent = useCallback((raw: unknown) => {
+    const ev = raw as AgentEvent;
+    switch (ev.type) {
+      case "token":
+        setMessages((prev) => {
+          const next = [...prev];
+          const last = next[next.length - 1];
+          if (last && last.role === "assistant") {
+            next[next.length - 1] = { ...last, text: last.text + ev.token };
+          }
+          return next;
+        });
+        break;
+      case "tool_start":
+        appendActivity(`调用工具 ${ev.name}…`);
+        break;
+      case "tool_result":
+        appendActivity(`工具 ${ev.name} 完成`);
+        break;
+      case "heartbeat":
+        setLastHeartbeat(new Date());
+        break;
+      case "error":
+        setError(`${ev.message}（${ev.code} / ${ev.trace_id}）`);
+        break;
+      case "done":
+        setFinishReason(ev.finish_reason);
+        setMessages((prev) => {
+          const next = [...prev];
+          const last = next[next.length - 1];
+          if (last && last.role === "assistant") {
+            // done 事件携带最终全文（校验后的文本），覆盖流式拼接
+            next[next.length - 1] = { ...last, text: ev.text || last.text,
+                                      streaming: false };
+          }
+          return next;
+        });
+        break;
+      case "cancelled":
+        appendActivity("已取消");
+        break;
+      case "reconnect":
+        appendActivity(`断线重连指引：从事件 #${ev.last_event_id} 续传`);
+        break;
+    }
+  }, []);
+
+  const send = () => {
+    const text = input.trim();
+    if (!text || streaming) return;
+    setError(null);
+    setFinishReason(null);
+    setInput("");
+    setMessages((prev) => [
+      ...prev,
+      { role: "user", text, activity: [] },
+      { role: "assistant", text: "", activity: [], streaming: true },
+    ]);
+    setStreaming(true);
+    const controller = streamChat(text, activeSession, {
+      onEvent,
+      onSessionId: (sid) => {
+        setActiveSession(sid);
+        void loadSessions();
+      },
+      onDone: () => {
+        setStreaming(false);
+        setLastHeartbeat(new Date());
+        void loadSessions();
+      },
+      onError: (err) => {
+        setStreaming(false);
+        setError(err.message);
+        setMessages((prev) => {
+          const next = [...prev];
+          const last = next[next.length - 1];
+          if (last?.streaming) {
+            next[next.length - 1] = { ...last, streaming: false };
+          }
+          return next;
+        });
+      },
+    });
+    abortRef.current = controller;
+  };
+
+  const cancel = () => {
+    abortRef.current?.abort();
+    if (activeSession !== null) {
+      void api(`/api/v1/chat/${activeSession}/cancel`,
+               { method: "POST" }).catch(() => undefined);
+    }
+  };
+
+  const openSession = async (sid: number) => {
+    if (streaming) return;
+    setActiveSession(sid);
+    setFinishReason(null);
+    setError(null);
+    // R-FE-07：续传时加载历史消息渲染（后端归属校验，他人会话 404）
+    try {
+      const data = await api<{ items: { role: string; content: string }[] }>(
+        `/api/v1/chat/${sid}/messages`);
+      setMessages(data.items.map((m) => ({
+        role: m.role as "user" | "assistant",
+        text: m.content,
+        activity: [],
+        streaming: false,
+      })));
+    } catch (e) {
+      setMessages([]);
+      setError(String(e instanceof Error ? e.message : e));
+    }
+  };
+
+  const newSession = () => {
+    if (streaming) return;
+    setActiveSession(null);
+    setMessages([]);
+    setFinishReason(null);
+    setError(null);
+  };
+
+  return (
+    <div className="chat-layout">
+      <div className="chat-sessions">
+        <h3>会话</h3>
+        <div className="session-item" onClick={newSession}>＋ 新对话</div>
+        {sessions.map((s) => (
+          <div key={s.session_id}
+               className={`session-item${s.session_id === activeSession
+                 ? " active" : ""}`}
+               onClick={() => void openSession(s.session_id)}>
+            #{s.session_id}
+            {s.closed_at
+              ? <span className="closed">（已关闭）</span>
+              : s.summary
+                ? ` · ${s.summary.slice(0, 18)}`
+                : ""}
+          </div>
+        ))}
+      </div>
+      <div className="chat-main">
+        <div className="chat-log" ref={logRef}>
+          {messages.length === 0 && (
+            <div className="muted small" style={{ margin: "auto" }}>
+              开始对话：Agent 会先了解你的目标、训练条件与饮食偏好，
+              再生成个性化计划。训练与饮食双线均可聊。
+            </div>
+          )}
+          {messages.map((m, i) => (
+            <div key={i} className={`msg ${m.role}`}>
+              {m.text}
+              {m.streaming && <span className="live-dot" />}
+              {m.activity.map((a, j) => (
+                <span key={j} className="activity">{a}</span>
+              ))}
+            </div>
+          ))}
+        </div>
+        {error && <div className="error-banner">{error}</div>}
+        <div className="chat-input">
+          <textarea value={input} placeholder="输入消息，Enter 发送，Shift+Enter 换行"
+                    onChange={(e) => setInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        send();
+                      }
+                    }} />
+          {streaming
+            ? <button className="btn danger" onClick={cancel}>取消</button>
+            : <button className="btn primary" onClick={send}>发送</button>}
+        </div>
+        <div className="statusbar">
+          <span>
+            {activeSession !== null ? `会话 #${activeSession}` : "新会话（发送后建立）"}
+            {finishReason && ` · ${FINISH_LABEL[finishReason] ?? finishReason}`}
+          </span>
+          <span className={lastHeartbeat ? "live" : ""}>
+            {lastHeartbeat
+              ? `连接正常 · ${lastHeartbeat.toLocaleTimeString()}`
+              : "等待连接"}
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}

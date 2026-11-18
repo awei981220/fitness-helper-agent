@@ -118,3 +118,18 @@ def close_chat_session(session_id: int,
 def list_sessions(user=Depends(rls_context),
                   factory: EngineFactory | None = Depends(get_factory)):
     return {"items": repo.list_user_sessions(user.id, factory=factory)}
+
+
+@router.get("/{session_id}/messages",
+            dependencies=[Depends(rate_limit("api"))])  # R-FE-07
+def list_session_messages(session_id: int,
+                          limit: int = 100,   # R-FE-14：防长会话全量拖取
+                          user=Depends(rls_context),
+                          factory: EngineFactory | None = Depends(
+                              get_factory)):
+    """会话历史消息（前端侧栏续传时加载渲染）。归属校验走 storage 层
+    _owned_session 同款口径——他人会话/不存在统一 404 不枚举。
+    R-FE-14：默认只回最近 limit 条（上限 200），长会话不一次全量返回。"""
+    limit = max(1, min(limit, 200))
+    items = repo.list_messages(session_id, user.id, factory=factory)
+    return {"items": items[-limit:], "truncated": len(items) > limit}

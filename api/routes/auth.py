@@ -38,9 +38,13 @@ def _set_refresh_cookie(response: Response, settings: ApiSettings,
     response.set_cookie(
         settings.refresh_cookie_name, refresh_token, httponly=True,
         secure=settings.cookie_secure, samesite="lax", path="/api/v1/auth")
+    # R-FE-02：csrf_token 需被前端 JS 读取做双提交（csrfHeaders 在 SPA
+    # 根路径读 document.cookie）；path 限定 /api/v1/auth 时 SPA 读不到、
+    # refresh/logout 403。path="/" 让非 httpOnly 的 csrf Cookie 对整站
+    # 可读（refresh Cookie 保持 auth 路径收窄）。
     response.set_cookie(
         settings.csrf_cookie_name, csrf_token, httponly=False,
-        secure=settings.cookie_secure, samesite="lax", path="/api/v1/auth")
+        secure=settings.cookie_secure, samesite="lax", path="/")
 
 
 @router.post("/register", response_model=TokenResponse,
@@ -92,13 +96,17 @@ def login(payload: LoginRequest, request: Request, response: Response,
 
 
 @router.post("/refresh", response_model=TokenResponse)
-def refresh(payload: RefreshRequest, request: Request, response: Response,
+def refresh(request: Request, response: Response,
             settings: ApiSettings = Depends(get_settings),
             factory: EngineFactory | None = Depends(get_factory),
-            _csrf=Depends(csrf_protect)
+            _csrf=Depends(csrf_protect),
+            payload: RefreshRequest | None = None,
             ) -> TokenResponse:
-    refresh_token = payload.refresh_token or request.cookies.get(
-        settings.refresh_cookie_name)
+    # 空请求体兼容：浏览器前端只发 Cookie + CSRF 头不带 JSON body；
+    # payload 整体可缺省（| None），否则全可选字段模型遇空体仍 422
+    # （请求参数非法: body），refresh 链在浏览器端全挂。
+    refresh_token = (payload.refresh_token if payload else None) or \
+        request.cookies.get(settings.refresh_cookie_name)
     if not refresh_token:
         raise AuthError("unauthorized", "缺少 refresh 令牌")
     tokens = rotate_token_pair(settings, refresh_token,

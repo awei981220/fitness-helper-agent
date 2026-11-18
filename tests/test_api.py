@@ -228,6 +228,15 @@ class TestAuthLifecycle(ApiTestBase):
         self.assertEqual(r.status_code, 403, r.text)
         self.assertEqual(r.json()["error"]["code"], "forbidden")
 
+    def test_refresh_accepts_empty_body_cookie_only(self):
+        """浏览器前端只发 Cookie + CSRF 头不带 JSON body（R-FE 修复）：
+        payload 整体可缺省，空体不得 422/400。"""
+        self.register("alice")
+        headers = self.csrf_headers()
+        r = self.client.post("/api/v1/auth/refresh", headers=headers)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIn("access_token", r.json())
+
 
 class TestSoftDeleteAndConsent(ApiTestBase):
     def test_soft_delete_blocks_login_and_restore_allows(self):
@@ -464,6 +473,54 @@ class TestPlanIdempotency(ApiTestBase):
         r3 = self.client.post("/api/v1/plans", headers={
             **headers, "Idempotency-Key": "idem-key-0002"}, json=payload)
         self.assertNotEqual(r3.json()["plan_id"], plan_id)
+
+
+class TestChatHistoryMessages(ApiTestBase):
+    """R-FE-07：GET /chat/{id}/messages 续传加载历史消息。"""
+
+    def test_messages_listed_in_order_and_owner_only(self):
+        tokens = self.register("alice")
+        uid = self._uid("alice")
+        sid = repo.create_session(uid)
+        repo.append_message(sid, uid, "user", "你好")
+        repo.append_message(sid, uid, "assistant", "你好！")
+        headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+
+        r = self.client.get(f"/api/v1/chat/{sid}/messages", headers=headers)
+        self.assertEqual(r.status_code, 200, r.text)
+        items = r.json()["items"]
+        self.assertEqual([m["role"] for m in items], ["user", "assistant"])
+        self.assertEqual(items[1]["content"], "你好！")
+
+        # 他人会话/不存在统一 404 不枚举（B1-2 归属口径）
+        bob = self.register("bob")
+        r2 = self.client.get(
+            f"/api/v1/chat/{sid}/messages",
+            headers={"Authorization": f"Bearer {bob['access_token']}"})
+        self.assertEqual(r2.status_code, 404, r2.text)
+
+    def test_messages_limit_returns_tail_with_truncated_flag(self):
+        """R-FE-14：长会话不一次全量返回——limit 截断为尾部并标记。"""
+        tokens = self.register("alice")
+        uid = self._uid("alice")
+        sid = repo.create_session(uid)
+        for i in range(5):
+            repo.append_message(sid, uid, "user", f"msg-{i}")
+        headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+
+        r = self.client.get(f"/api/v1/chat/{sid}/messages?limit=2",
+                            headers=headers)
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertEqual([m["content"] for m in body["items"]],
+                         ["msg-3", "msg-4"])
+        self.assertTrue(body["truncated"])
+
+        # 上限钳制：limit=999 → 最多 200，仍完整返回短会话
+        r2 = self.client.get(f"/api/v1/chat/{sid}/messages?limit=999",
+                             headers=headers)
+        self.assertEqual(r2.status_code, 200, r2.text)
+        self.assertEqual(len(r2.json()["items"]), 5)
 
 
 class TestMemoryCreate(ApiTestBase):
