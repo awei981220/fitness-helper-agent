@@ -1,0 +1,57 @@
+# ③.5 staging：API + PostgreSQL + 前端静态托管 + nginx 同源反代
+# 用法（项目根目录）：
+#   docker compose -f deploy/staging/docker-compose.yml up -d --build
+# 访问 http://localhost:8080 （同源：/api/v1 与 /healthz 由 nginx 反代到 api）
+# 密钥纪律：AGENT_API_KEY 只经 env_file 注入容器运行时环境，
+# 不 bake 进镜像、不进仓库（.env / .env.staging 均被 git 忽略）。
+name: fitness-staging
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: fitness
+      POSTGRES_PASSWORD: ${STAGING_PG_PASSWORD:?请在 deploy/staging/.env 设置}
+      POSTGRES_DB: fitness
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fitness -d fitness"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    # 仅容器网络内可达，不暴露宿主端口（宿主 5433 已被本地 PG 占用）
+
+  api:
+    build:
+      context: ../..
+      dockerfile: deploy/staging/Dockerfile.api
+    env_file:
+      - ../../.env          # AGENT_*（含 key，仅容器运行时注入）
+      - .env               # JWT_SECRET / STAGING_PG_PASSWORD（compose 同目录自动加载）
+    environment:
+      # 覆盖 .env 中的开发态配置——staging 按生产同构跑：
+      APP_ENV: production          # 生产 fail-closed（缺 key/密钥即启动失败）
+      AGENT_LLM_REQUIRED: "1"      # R-LLM-13：显式声明真实 LLM 必需
+      DATABASE_URL: postgresql+psycopg://fitness:${STAGING_PG_PASSWORD}@db:5432/fitness
+      CORS_ORIGINS: http://localhost:8080   # 同源反代下仅本站来源
+    depends_on:
+      db:
+        condition: service_healthy
+    command: >-
+      sh -c "alembic -c storage/migrations/alembic.ini upgrade head
+      && uvicorn --factory api.main:create_app --host 0.0.0.0 --port 8000"
+    # alembic upgrade head 负责建 schema + 动作目录 seed（PG 首启空库）
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ../..
+      dockerfile: deploy/staging/Dockerfile.web
+    ports:
+      - "8080:80"
+    depends_on:
+      - api
+
+volumes:
+  pgdata:
