@@ -103,6 +103,11 @@ export default function ChatPage() {
       case "reconnect":
         appendActivity(`断线重连指引：从事件 #${ev.last_event_id} 续传`);
         break;
+      case "memory_candidate":
+        // R-M2-05：候选不直接写入记忆——提示用户去记忆页确认/拒绝
+        appendActivity(`提取到 ${ev.candidates.length} 条记忆候选，`
+                       + "请到「记忆」页确认或拒绝");
+        break;
     }
   }, []);
 

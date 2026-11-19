@@ -43,6 +43,15 @@ export interface RecallHit {
   confidence: number;
 }
 
+export interface MemoryCandidate {
+  candidate_id: number;
+  session_id: number;
+  kind: string;
+  content: string;
+  confidence: number;
+  created_at: string;
+}
+
 export interface ChatSessionInfo {
   session_id: number;
   started_at: string;
@@ -61,4 +70,8 @@ export type AgentEvent =
   | { type: "done"; finish_reason: string; text: string; trace_id: string }
   | { type: "cancelled"; trace_id: string }
   | { type: "heartbeat" }
-  | { type: "reconnect"; last_event_id: number };
+  | { type: "reconnect"; last_event_id: number }
+  // ④ 记忆写入 B：编排器提取的记忆候选（R-M2-05：前端提示去确认）
+  | { type: "memory_candidate";
+      candidates: { candidate_id: number; kind: string;
+                    content: string }[] };

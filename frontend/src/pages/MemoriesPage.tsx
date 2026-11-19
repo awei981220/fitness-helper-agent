@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { api, ApiError } from "../api/client";
-import type { MemoryItem, RecallHit } from "../api/types";
+import type { MemoryCandidate, MemoryItem, RecallHit } from "../api/types";
 
 const KIND_LABEL: Record<string, string> = {
   profile: "画像", fact: "事实", preference: "偏好",
@@ -12,8 +12,9 @@ const KIND_LABEL: Record<string, string> = {
  * - 显式保存：POST /memories（source=user）；
  * - 召回检索：GET /memories/recall?q=；
  * - 墓碑删除：DELETE /memories/{id}；
- * - "记忆候选确认"组件：④ 批（Agent 提取 + 用户确认）落地位置，
- *   当前为占位插槽，避免届时返工页面结构。
+ * - "记忆候选确认"组件（④ 记忆写入 B）：展示编排器提取的 pending
+ *   候选，确认 → POST /candidates/{id}/accept 写入正式记忆
+ *   （source=agent），拒绝 → decline 留审计痕，均刷新列表。
  */
 export default function MemoriesPage() {
   const [items, setItems] = useState<MemoryItem[]>([]);
@@ -22,8 +23,38 @@ export default function MemoriesPage() {
   const [newContent, setNewContent] = useState("");
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<RecallHit[] | null>(null);
+  const [candidates, setCandidates] = useState<MemoryCandidate[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [tip, setTip] = useState<string | null>(null);
+
+  const loadCandidates = useCallback(async () => {
+    try {
+      const data = await api<{ items: MemoryCandidate[] }>(
+        "/api/v1/memories/candidates");
+      setCandidates(data.items);
+    } catch (e) {
+      setError(e instanceof ApiError ? e.detail : String(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadCandidates();
+  }, [loadCandidates]);
+
+  const decide = async (id: number, action: "accept" | "decline") => {
+    setError(null);
+    setTip(null);
+    try {
+      await api(`/api/v1/memories/candidates/${id}/${action}`,
+                { method: "POST" });
+      setTip(action === "accept" ? "已确认写入长期记忆" : "已拒绝该候选");
+      await loadCandidates();
+      await load();
+    } catch (e) {
+      setError(e instanceof ApiError ? e.detail : String(e));
+      await loadCandidates();
+    }
+  };
 
   const load = useCallback(async () => {
     setError(null);
@@ -111,11 +142,28 @@ export default function MemoriesPage() {
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>记忆候选确认（④ 批预留）</h3>
-        <div className="candidate-slot">
-          后续版本将在此展示 Agent 从对话中提取的记忆候选，
-          由你确认后写入——当前为预留插槽，组件接口已按此位置设计。
-        </div>
+        <h3 style={{ marginTop: 0 }}>记忆候选确认</h3>
+        <p className="muted small">
+          Agent 从对话中提取的候选事实/偏好，经你确认后才会写入长期
+          记忆并注入上下文；拒绝的候选仅留审计痕，不影响回答。
+          候选会一直保留到你确认/拒绝或删除账号（R-M2-13 口径）。
+        </p>
+        {candidates.length === 0 && <div className="muted small">
+          暂无待确认候选——多聊几轮后这里会出现建议</div>}
+        {candidates.map((c) => (
+          <div key={c.candidate_id} className="mem-item"
+               style={{ marginBottom: 8 }}>
+            <span className="kind">{KIND_LABEL[c.kind] ?? c.kind}</span>
+            <span className="content">{c.content}</span>
+            <span className="meta">启发置信 {c.confidence.toFixed(1)}</span>
+            <button className="btn primary"
+                    onClick={() => void decide(c.candidate_id, "accept")}>
+              确认</button>
+            <button className="btn"
+                    onClick={() => void decide(c.candidate_id, "decline")}>
+              拒绝</button>
+          </div>
+        ))}
       </div>
 
       <div className="card">
