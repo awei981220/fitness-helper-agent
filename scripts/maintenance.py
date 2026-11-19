@@ -15,6 +15,11 @@ BACKUP_DB_URL（维护专用角色，owner 或 BYPASSRLS；独立工厂、不与
 输出：stdout 打印结构化 JSON 汇总（每项 status/rows/error，附
 archive_stale_sessions 明细）；exit code 契约：0 全部成功 / 1 有任务
 失败 / 2 锁冲突（上一轮仍在跑）。exit 非 0 即告警（runbook §6）。
+
+候选保留口径（R-M2-13）：记忆候选 pending 状态永不维护清理——
+保留至用户确认/拒绝或账号删除（FK 级联）；已决候选
+（accepted/declined）满 180 天由 purge_decided_memory_candidates
+物理清除，与消息保留策略同口径。
 """
 
 from __future__ import annotations
