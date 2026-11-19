@@ -1,0 +1,1106 @@
+{
+  "user": {
+    "id": 17,
+    "username": "e2e-walk-20261119",
+    "timezone": "Asia/Shanghai",
+    "consent_version": "1.2",
+    "consent_at": "2026-11-19T07:19:37.289150",
+    "created_at": "2026-11-19T07:19:37.290959",
+    "deleted_at": null
+  },
+  "profile_history": [
+    {
+      "version": 2,
+      "is_current": true,
+      "created_at": "2026-11-19T07:25:38.396256",
+      "profile": {
+        "sex": "male",
+        "age": 30,
+        "height_cm": 175,
+        "weight_kg": 70,
+        "primary_goal": "减脂",
+        "goal_horizon_weeks": 12,
+        "environment": "商业健身房",
+        "days_per_week": 3,
+        "session_minutes": "30-60",
+        "experience": "新手(<6月)",
+        "daily_activity": "久坐",
+        "dietary_restrictions": [],
+        "eat_out_freq": "几乎自己做饭",
+        "diseases": [
+          "无"
+        ],
+        "injuries": [
+          "无"
+        ],
+        "medications": "无",
+        "pregnancy": false,
+        "ed_weight_distress": false,
+        "ed_binge_purge": false
+      }
+    },
+    {
+      "version": 1,
+      "is_current": false,
+      "created_at": "2026-11-19T07:23:04.875228",
+      "profile": {
+        "sex": "male",
+        "age": 30,
+        "height_cm": 175,
+        "weight_kg": 70,
+        "primary_goal": "减脂",
+        "goal_horizon_weeks": 12,
+        "environment": "商业健身房",
+        "days_per_week": 3,
+        "session_minutes": "30-60",
+        "experience": "新手(<6月)",
+        "daily_activity": "久坐",
+        "dietary_restrictions": [],
+        "eat_out_freq": "几乎自己做饭",
+        "diseases": [
+          "无"
+        ],
+        "injuries": [
+          "膝"
+        ],
+        "medications": "无",
+        "pregnancy": false,
+        "ed_weight_distress": false,
+        "ed_binge_purge": false
+      }
+    }
+  ],
+  "body_records": [],
+  "plans": [
+    {
+      "plan_version": 1,
+      "status": "active",
+      "schema_version": 1,
+      "created_at": "2026-11-19T07:28:02.982141",
+      "plan": {
+        "schema_version": 1,
+        "start_date": "2026-11-19",
+        "end_date": "2027-02-11",
+        "current_week": 1,
+        "weeks": [
+          {
+            "week": 1,
+            "days": [
+              {
+                "day": 1,
+                "focus": "下肢",
+                "slots": [
+                  {
+                    "slot_id": "w1d1s1",
+                    "exercise_id": "barbell_squat",
+                    "exercise_name": "杠铃深蹲",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  },
+                  {
+                    "slot_id": "w1d1s2",
+                    "exercise_id": "plank",
+                    "exercise_name": "平板支撑",
+                    "sets": 3,
+                    "reps": "30秒",
+                    "rest_sec": 90,
+                    "note": null
+                  }
+                ]
+              },
+              {
+                "day": 2,
+                "focus": "推",
+                "slots": [
+                  {
+                    "slot_id": "w1d2s1",
+                    "exercise_id": "barbell_bench_press",
+                    "exercise_name": "杠铃卧推",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  }
+                ]
+              },
+              {
+                "day": 3,
+                "focus": "髋铰链",
+                "slots": [
+                  {
+                    "slot_id": "w1d3s1",
+                    "exercise_id": "romanian_deadlift",
+                    "exercise_name": "罗马尼亚硬拉",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  },
+                  {
+                    "slot_id": "w1d3s2",
+                    "exercise_id": "barbell_row",
+                    "exercise_name": "杠铃俯身划船",
+                    "sets": 3,
+                    "reps": "8-12",
+                    "rest_sec": 90,
+                    "note": null
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "week": 2,
+            "days": [
+              {
+                "day": 1,
+                "focus": "下肢",
+                "slots": [
+                  {
+                    "slot_id": "w2d1s1",
+                    "exercise_id": "barbell_squat",
+                    "exercise_name": "杠铃深蹲",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  },
+                  {
+                    "slot_id": "w2d1s2",
+                    "exercise_id": "plank",
+                    "exercise_name": "平板支撑",
+                    "sets": 3,
+                    "reps": "30秒",
+                    "rest_sec": 90,
+                    "note": null
+                  }
+                ]
+              },
+              {
+                "day": 2,
+                "focus": "推",
+                "slots": [
+                  {
+                    "slot_id": "w2d2s1",
+                    "exercise_id": "barbell_bench_press",
+                    "exercise_name": "杠铃卧推",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  }
+                ]
+              },
+              {
+                "day": 3,
+                "focus": "髋铰链",
+                "slots": [
+                  {
+                    "slot_id": "w2d3s1",
+                    "exercise_id": "romanian_deadlift",
+                    "exercise_name": "罗马尼亚硬拉",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  },
+                  {
+                    "slot_id": "w2d3s2",
+                    "exercise_id": "barbell_row",
+                    "exercise_name": "杠铃俯身划船",
+                    "sets": 3,
+                    "reps": "8-12",
+                    "rest_sec": 90,
+                    "note": null
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "week": 3,
+            "days": [
+              {
+                "day": 1,
+                "focus": "下肢",
+                "slots": [
+                  {
+                    "slot_id": "w3d1s1",
+                    "exercise_id": "barbell_squat",
+                    "exercise_name": "杠铃深蹲",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  },
+                  {
+                    "slot_id": "w3d1s2",
+                    "exercise_id": "plank",
+                    "exercise_name": "平板支撑",
+                    "sets": 3,
+                    "reps": "30秒",
+                    "rest_sec": 90,
+                    "note": null
+                  }
+                ]
+              },
+              {
+                "day": 2,
+                "focus": "推",
+                "slots": [
+                  {
+                    "slot_id": "w3d2s1",
+                    "exercise_id": "barbell_bench_press",
+                    "exercise_name": "杠铃卧推",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  }
+                ]
+              },
+              {
+                "day": 3,
+                "focus": "髋铰链",
+                "slots": [
+                  {
+                    "slot_id": "w3d3s1",
+                    "exercise_id": "romanian_deadlift",
+                    "exercise_name": "罗马尼亚硬拉",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  },
+                  {
+                    "slot_id": "w3d3s2",
+                    "exercise_id": "barbell_row",
+                    "exercise_name": "杠铃俯身划船",
+                    "sets": 3,
+                    "reps": "8-12",
+                    "rest_sec": 90,
+                    "note": null
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "week": 4,
+            "days": [
+              {
+                "day": 1,
+                "focus": "下肢",
+                "slots": [
+                  {
+                    "slot_id": "w4d1s1",
+                    "exercise_id": "barbell_squat",
+                    "exercise_name": "杠铃深蹲",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  },
+                  {
+                    "slot_id": "w4d1s2",
+                    "exercise_id": "plank",
+                    "exercise_name": "平板支撑",
+                    "sets": 3,
+                    "reps": "30秒",
+                    "rest_sec": 90,
+                    "note": null
+                  }
+                ]
+              },
+              {
+                "day": 2,
+                "focus": "推",
+                "slots": [
+                  {
+                    "slot_id": "w4d2s1",
+                    "exercise_id": "barbell_bench_press",
+                    "exercise_name": "杠铃卧推",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  }
+                ]
+              },
+              {
+                "day": 3,
+                "focus": "髋铰链",
+                "slots": [
+                  {
+                    "slot_id": "w4d3s1",
+                    "exercise_id": "romanian_deadlift",
+                    "exercise_name": "罗马尼亚硬拉",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  },
+                  {
+                    "slot_id": "w4d3s2",
+                    "exercise_id": "barbell_row",
+                    "exercise_name": "杠铃俯身划船",
+                    "sets": 3,
+                    "reps": "8-12",
+                    "rest_sec": 90,
+                    "note": null
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "week": 5,
+            "days": [
+              {
+                "day": 1,
+                "focus": "下肢",
+                "slots": [
+                  {
+                    "slot_id": "w5d1s1",
+                    "exercise_id": "barbell_squat",
+                    "exercise_name": "杠铃深蹲",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  },
+                  {
+                    "slot_id": "w5d1s2",
+                    "exercise_id": "plank",
+                    "exercise_name": "平板支撑",
+                    "sets": 3,
+                    "reps": "30秒",
+                    "rest_sec": 90,
+                    "note": null
+                  }
+                ]
+              },
+              {
+                "day": 2,
+                "focus": "推",
+                "slots": [
+                  {
+                    "slot_id": "w5d2s1",
+                    "exercise_id": "barbell_bench_press",
+                    "exercise_name": "杠铃卧推",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  }
+                ]
+              },
+              {
+                "day": 3,
+                "focus": "髋铰链",
+                "slots": [
+                  {
+                    "slot_id": "w5d3s1",
+                    "exercise_id": "romanian_deadlift",
+                    "exercise_name": "罗马尼亚硬拉",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  },
+                  {
+                    "slot_id": "w5d3s2",
+                    "exercise_id": "barbell_row",
+                    "exercise_name": "杠铃俯身划船",
+                    "sets": 3,
+                    "reps": "8-12",
+                    "rest_sec": 90,
+                    "note": null
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "week": 6,
+            "days": [
+              {
+                "day": 1,
+                "focus": "下肢",
+                "slots": [
+                  {
+                    "slot_id": "w6d1s1",
+                    "exercise_id": "barbell_squat",
+                    "exercise_name": "杠铃深蹲",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  },
+                  {
+                    "slot_id": "w6d1s2",
+                    "exercise_id": "plank",
+                    "exercise_name": "平板支撑",
+                    "sets": 3,
+                    "reps": "30秒",
+                    "rest_sec": 90,
+                    "note": null
+                  }
+                ]
+              },
+              {
+                "day": 2,
+                "focus": "推",
+                "slots": [
+                  {
+                    "slot_id": "w6d2s1",
+                    "exercise_id": "barbell_bench_press",
+                    "exercise_name": "杠铃卧推",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  }
+                ]
+              },
+              {
+                "day": 3,
+                "focus": "髋铰链",
+                "slots": [
+                  {
+                    "slot_id": "w6d3s1",
+                    "exercise_id": "romanian_deadlift",
+                    "exercise_name": "罗马尼亚硬拉",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  },
+                  {
+                    "slot_id": "w6d3s2",
+                    "exercise_id": "barbell_row",
+                    "exercise_name": "杠铃俯身划船",
+                    "sets": 3,
+                    "reps": "8-12",
+                    "rest_sec": 90,
+                    "note": null
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "week": 7,
+            "days": [
+              {
+                "day": 1,
+                "focus": "下肢",
+                "slots": [
+                  {
+                    "slot_id": "w7d1s1",
+                    "exercise_id": "barbell_squat",
+                    "exercise_name": "杠铃深蹲",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  },
+                  {
+                    "slot_id": "w7d1s2",
+                    "exercise_id": "plank",
+                    "exercise_name": "平板支撑",
+                    "sets": 3,
+                    "reps": "30秒",
+                    "rest_sec": 90,
+                    "note": null
+                  }
+                ]
+              },
+              {
+                "day": 2,
+                "focus": "推",
+                "slots": [
+                  {
+                    "slot_id": "w7d2s1",
+                    "exercise_id": "barbell_bench_press",
+                    "exercise_name": "杠铃卧推",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  }
+                ]
+              },
+              {
+                "day": 3,
+                "focus": "髋铰链",
+                "slots": [
+                  {
+                    "slot_id": "w7d3s1",
+                    "exercise_id": "romanian_deadlift",
+                    "exercise_name": "罗马尼亚硬拉",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  },
+                  {
+                    "slot_id": "w7d3s2",
+                    "exercise_id": "barbell_row",
+                    "exercise_name": "杠铃俯身划船",
+                    "sets": 3,
+                    "reps": "8-12",
+                    "rest_sec": 90,
+                    "note": null
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "week": 8,
+            "days": [
+              {
+                "day": 1,
+                "focus": "下肢",
+                "slots": [
+                  {
+                    "slot_id": "w8d1s1",
+                    "exercise_id": "barbell_squat",
+                    "exercise_name": "杠铃深蹲",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  },
+                  {
+                    "slot_id": "w8d1s2",
+                    "exercise_id": "plank",
+                    "exercise_name": "平板支撑",
+                    "sets": 3,
+                    "reps": "30秒",
+                    "rest_sec": 90,
+                    "note": null
+                  }
+                ]
+              },
+              {
+                "day": 2,
+                "focus": "推",
+                "slots": [
+                  {
+                    "slot_id": "w8d2s1",
+                    "exercise_id": "barbell_bench_press",
+                    "exercise_name": "杠铃卧推",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  }
+                ]
+              },
+              {
+                "day": 3,
+                "focus": "髋铰链",
+                "slots": [
+                  {
+                    "slot_id": "w8d3s1",
+                    "exercise_id": "romanian_deadlift",
+                    "exercise_name": "罗马尼亚硬拉",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  },
+                  {
+                    "slot_id": "w8d3s2",
+                    "exercise_id": "barbell_row",
+                    "exercise_name": "杠铃俯身划船",
+                    "sets": 3,
+                    "reps": "8-12",
+                    "rest_sec": 90,
+                    "note": null
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "week": 9,
+            "days": [
+              {
+                "day": 1,
+                "focus": "下肢",
+                "slots": [
+                  {
+                    "slot_id": "w9d1s1",
+                    "exercise_id": "barbell_squat",
+                    "exercise_name": "杠铃深蹲",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  },
+                  {
+                    "slot_id": "w9d1s2",
+                    "exercise_id": "plank",
+                    "exercise_name": "平板支撑",
+                    "sets": 3,
+                    "reps": "30秒",
+                    "rest_sec": 90,
+                    "note": null
+                  }
+                ]
+              },
+              {
+                "day": 2,
+                "focus": "推",
+                "slots": [
+                  {
+                    "slot_id": "w9d2s1",
+                    "exercise_id": "barbell_bench_press",
+                    "exercise_name": "杠铃卧推",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  }
+                ]
+              },
+              {
+                "day": 3,
+                "focus": "髋铰链",
+                "slots": [
+                  {
+                    "slot_id": "w9d3s1",
+                    "exercise_id": "romanian_deadlift",
+                    "exercise_name": "罗马尼亚硬拉",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  },
+                  {
+                    "slot_id": "w9d3s2",
+                    "exercise_id": "barbell_row",
+                    "exercise_name": "杠铃俯身划船",
+                    "sets": 3,
+                    "reps": "8-12",
+                    "rest_sec": 90,
+                    "note": null
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "week": 10,
+            "days": [
+              {
+                "day": 1,
+                "focus": "下肢",
+                "slots": [
+                  {
+                    "slot_id": "w10d1s1",
+                    "exercise_id": "barbell_squat",
+                    "exercise_name": "杠铃深蹲",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  },
+                  {
+                    "slot_id": "w10d1s2",
+                    "exercise_id": "plank",
+                    "exercise_name": "平板支撑",
+                    "sets": 3,
+                    "reps": "30秒",
+                    "rest_sec": 90,
+                    "note": null
+                  }
+                ]
+              },
+              {
+                "day": 2,
+                "focus": "推",
+                "slots": [
+                  {
+                    "slot_id": "w10d2s1",
+                    "exercise_id": "barbell_bench_press",
+                    "exercise_name": "杠铃卧推",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  }
+                ]
+              },
+              {
+                "day": 3,
+                "focus": "髋铰链",
+                "slots": [
+                  {
+                    "slot_id": "w10d3s1",
+                    "exercise_id": "romanian_deadlift",
+                    "exercise_name": "罗马尼亚硬拉",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  },
+                  {
+                    "slot_id": "w10d3s2",
+                    "exercise_id": "barbell_row",
+                    "exercise_name": "杠铃俯身划船",
+                    "sets": 3,
+                    "reps": "8-12",
+                    "rest_sec": 90,
+                    "note": null
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "week": 11,
+            "days": [
+              {
+                "day": 1,
+                "focus": "下肢",
+                "slots": [
+                  {
+                    "slot_id": "w11d1s1",
+                    "exercise_id": "barbell_squat",
+                    "exercise_name": "杠铃深蹲",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  },
+                  {
+                    "slot_id": "w11d1s2",
+                    "exercise_id": "plank",
+                    "exercise_name": "平板支撑",
+                    "sets": 3,
+                    "reps": "30秒",
+                    "rest_sec": 90,
+                    "note": null
+                  }
+                ]
+              },
+              {
+                "day": 2,
+                "focus": "推",
+                "slots": [
+                  {
+                    "slot_id": "w11d2s1",
+                    "exercise_id": "barbell_bench_press",
+                    "exercise_name": "杠铃卧推",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  }
+                ]
+              },
+              {
+                "day": 3,
+                "focus": "髋铰链",
+                "slots": [
+                  {
+                    "slot_id": "w11d3s1",
+                    "exercise_id": "romanian_deadlift",
+                    "exercise_name": "罗马尼亚硬拉",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  },
+                  {
+                    "slot_id": "w11d3s2",
+                    "exercise_id": "barbell_row",
+                    "exercise_name": "杠铃俯身划船",
+                    "sets": 3,
+                    "reps": "8-12",
+                    "rest_sec": 90,
+                    "note": null
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "week": 12,
+            "days": [
+              {
+                "day": 1,
+                "focus": "下肢",
+                "slots": [
+                  {
+                    "slot_id": "w12d1s1",
+                    "exercise_id": "barbell_squat",
+                    "exercise_name": "杠铃深蹲",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  },
+                  {
+                    "slot_id": "w12d1s2",
+                    "exercise_id": "plank",
+                    "exercise_name": "平板支撑",
+                    "sets": 3,
+                    "reps": "30秒",
+                    "rest_sec": 90,
+                    "note": null
+                  }
+                ]
+              },
+              {
+                "day": 2,
+                "focus": "推",
+                "slots": [
+                  {
+                    "slot_id": "w12d2s1",
+                    "exercise_id": "barbell_bench_press",
+                    "exercise_name": "杠铃卧推",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  }
+                ]
+              },
+              {
+                "day": 3,
+                "focus": "髋铰链",
+                "slots": [
+                  {
+                    "slot_id": "w12d3s1",
+                    "exercise_id": "romanian_deadlift",
+                    "exercise_name": "罗马尼亚硬拉",
+                    "sets": 4,
+                    "reps": "8-12",
+                    "rest_sec": 120,
+                    "note": null
+                  },
+                  {
+                    "slot_id": "w12d3s2",
+                    "exercise_id": "barbell_row",
+                    "exercise_name": "杠铃俯身划船",
+                    "sets": 3,
+                    "reps": "8-12",
+                    "rest_sec": 90,
+                    "note": null
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "workout_logs": [],
+  "checkins": [],
+  "sessions": [
+    {
+      "session_id": 35,
+      "started_at": "2026-11-19T07:26:00.054352",
+      "ended_at": null,
+      "closed_at": null,
+      "archived_at": null,
+      "summary": null
+    },
+    {
+      "session_id": 34,
+      "started_at": "2026-11-19T07:23:23.728424",
+      "ended_at": null,
+      "closed_at": null,
+      "archived_at": null,
+      "summary": null
+    },
+    {
+      "session_id": 33,
+      "started_at": "2026-11-19T07:19:59.663045",
+      "ended_at": null,
+      "closed_at": null,
+      "archived_at": null,
+      "summary": null
+    }
+  ],
+  "messages": [
+    {
+      "session_id": 35,
+      "items": [
+        {
+          "role": "user",
+          "content": "我每周三和周六晚上做力量训练，喜欢早上六点空腹有氧，右膝有旧伤，深蹲需要注意。请给我一份训练计划建议。",
+          "created_at": "2026-11-19T07:26:00.058184"
+        },
+        {
+          "role": "assistant",
+          "content": "暂时无法生成合规的回复，请稍后重试或联系支持。（输出校验未通过：输出为空（模型未给出可见回答））",
+          "created_at": "2026-11-19T07:26:45.601420"
+        },
+        {
+          "role": "user",
+          "content": "请给我一份适合新手的每周三练训练计划，包含深蹲、卧推、划船，每个动作给组数和次数。",
+          "created_at": "2026-11-19T07:27:30.792100"
+        },
+        {
+          "role": "assistant",
+          "content": "## 用药提示\n您正在服用药物，开始计划前建议咨询医生，确认运动与饮食安排。\n\n## 每周三练\n计划期：2026-11-19 至 2027-02-\n\n本工具的所有内容均为一般健身信息，非医疗建议，请根据自身情况调整并咨询专业人士。",
+          "created_at": "2026-11-19T07:28:02.987066"
+        },
+        {
+          "role": "user",
+          "content": "我平时喜欢早上六点空腹有氧，这个习惯坚持很多年了，饮食上我不吃牛肉。空腹有氧前需要注意什么？",
+          "created_at": "2026-11-19T07:28:34.794087"
+        },
+        {
+          "role": "assistant",
+          "content": "暂时无法生成合规的回复，请稍后重试或联系支持。（输出校验未通过：输出为空（模型未给出可见回答））",
+          "created_at": "2026-11-19T07:29:14.765175"
+        },
+        {
+          "role": "user",
+          "content": "空腹有氧前需要注意什么？简单回答三点即可。",
+          "created_at": "2026-11-19T07:29:37.513549"
+        },
+        {
+          "role": "assistant",
+          "content": "1. **先补水**：晨起适量饮水；空腹运动不要突然提高强度，以能正常交谈的轻松强度为宜。  \n2. **必要时少量进食**：若运动时间较长或容易低血糖，可提前吃一点易消化食物，并随身带糖。  \n3. **关注旧伤与不适**：右膝疼、头晕、心慌或恶心时立即停止，必要时改做低冲击活动或咨询专业人士。\n\n本工具的所有内容均为一般健身信息，非医疗建议，请根据自身情况调整并咨询专业人士。",
+          "created_at": "2026-11-19T07:29:43.778885"
+        }
+      ]
+    },
+    {
+      "session_id": 34,
+      "items": [
+        {
+          "role": "user",
+          "content": "我每周三和周六晚上做力量训练，喜欢早上六点空腹有氧，右膝有旧伤，深蹲需要注意。",
+          "created_at": "2026-11-19T07:23:23.732417"
+        }
+      ]
+    },
+    {
+      "session_id": 33,
+      "items": [
+        {
+          "role": "user",
+          "content": "我每周三和周六晚上做力量训练，喜欢早上六点空腹有氧，右膝有旧伤，深蹲需要注意。请根据这些给我一些建议。",
+          "created_at": "2026-11-19T07:19:59.669602"
+        },
+        {
+          "role": "assistant",
+          "content": "您的生理性别（男/女）？",
+          "created_at": "2026-11-19T07:19:59.680233"
+        }
+      ]
+    }
+  ],
+  "memories": [
+    {
+      "id": 10,
+      "kind": "preference",
+      "content": "饮食上不吃牛肉。",
+      "source": "agent",
+      "confidence": 0.7,
+      "superseded_by": null,
+      "deleted_at": null,
+      "deleted_by": null,
+      "updated_at": "2026-11-19T07:31:01.559797"
+    }
+  ],
+  "memory_candidates": [
+    {
+      "candidate_id": 10,
+      "session_id": 35,
+      "kind": "preference",
+      "content": "每周三和周六晚上进行力量训练。",
+      "confidence": 0.7,
+      "status": "declined",
+      "entry_id": null,
+      "created_at": "2026-11-19T07:29:51.953556",
+      "decided_at": "2026-11-19T07:31:23.906789",
+      "decided_by": "user"
+    },
+    {
+      "candidate_id": 11,
+      "session_id": 35,
+      "kind": "preference",
+      "content": "习惯早上六点空腹做有氧，已坚持多年。",
+      "confidence": 0.7,
+      "status": "declined",
+      "entry_id": null,
+      "created_at": "2026-11-19T07:29:51.960465",
+      "decided_at": "2026-11-19T07:31:23.902920",
+      "decided_by": "user"
+    },
+    {
+      "candidate_id": 12,
+      "session_id": 35,
+      "kind": "profile",
+      "content": "右膝有旧伤，做深蹲时需特别注意。",
+      "confidence": 0.7,
+      "status": "declined",
+      "entry_id": null,
+      "created_at": "2026-11-19T07:29:51.965901",
+      "decided_at": "2026-11-19T07:31:23.902187",
+      "decided_by": "user"
+    },
+    {
+      "candidate_id": 13,
+      "session_id": 35,
+      "kind": "preference",
+      "content": "饮食上不吃牛肉。",
+      "confidence": 0.7,
+      "status": "accepted",
+      "entry_id": 10,
+      "created_at": "2026-11-19T07:29:51.970670",
+      "decided_at": "2026-11-19T07:31:01.561324",
+      "decided_by": "user"
+    }
+  ],
+  "safety_assessments": [
+    {
+      "assessed_at": "2026-11-19T07:23:23.747875",
+      "blocked": false,
+      "reasons": [],
+      "profile_version": 1,
+      "source": "agent"
+    },
+    {
+      "assessed_at": "2026-11-19T07:26:00.070556",
+      "blocked": false,
+      "reasons": [],
+      "profile_version": 2,
+      "source": "agent"
+    },
+    {
+      "assessed_at": "2026-11-19T07:27:30.802916",
+      "blocked": false,
+      "reasons": [],
+      "profile_version": 2,
+      "source": "agent"
+    },
+    {
+      "assessed_at": "2026-11-19T07:28:34.804517",
+      "blocked": false,
+      "reasons": [],
+      "profile_version": 2,
+      "source": "agent"
+    },
+    {
+      "assessed_at": "2026-11-19T07:29:37.523675",
+      "blocked": false,
+      "reasons": [],
+      "profile_version": 2,
+      "source": "agent"
+    }
+  ]
+}
