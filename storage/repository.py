@@ -27,9 +27,12 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+logger = logging.getLogger(__name__)
 
 from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -1436,6 +1439,16 @@ def export_user_data(user_id: int,
 def create_refresh_token(user_id: int, token_hash: str, expires_at: datetime,
                          user_agent: str | None = None,
                          factory: EngineFactory | None = None) -> int:
+    # 长尾 UA（如无头浏览器，129+ 字符）曾使插入触发
+    # StringDataRightTruncation（列 varchar(128)）导致登录 500——入库前
+    # 按模型列宽截断（2026-11-19 ⑤ 批走查实证，staging 复现）。
+    if user_agent is not None:
+        col_len = RefreshToken.__table__.c.user_agent.type.length or 128
+        if len(user_agent) > col_len:
+            # R-UA-02：可观测性——只记长度，不记 UA 全文
+            logger.debug("user_agent truncated to %d chars (was %d)",
+                         col_len, len(user_agent))
+        user_agent = user_agent[:col_len]
     with session_scope(factory=factory) as s:
         row = RefreshToken(user_id=user_id, token_hash=token_hash,
                            expires_at=expires_at, user_agent=user_agent)
