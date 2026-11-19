@@ -17,7 +17,9 @@ from storage.engine import EngineFactory
 from storage.errors import DomainError, PermissionDeniedError
 
 from api.deps import get_factory, rate_limit, rls_context, rls_context_allow_deleted
-from api.privacy import PRIVACY_POLICY_VERSION
+from api.privacy import (
+    AI_DATA_FLOW_CLAUSE, MESSAGE_RETENTION_CLAUSE, PRIVACY_POLICY_VERSION,
+)
 from api.schemas import AccountDeleteRequest, ConsentRequest
 from api.security import verify_password
 
@@ -44,6 +46,12 @@ def get_account(user=Depends(rls_context),
         # R-2C-06：政策版本入 API，客户端可据此判断 consent 是否过期
         "privacy_policy_version": PRIVACY_POLICY_VERSION,
         "consent_up_to_date": (u.consent_version == PRIVACY_POLICY_VERSION),
+        # v1.2 隐私同意门禁：政策增量条款随账户信息下发，前端据此渲染
+        # 可读的条款全文（用户知情同意的可见载体）
+        "privacy_clauses": {
+            "message_retention": MESSAGE_RETENTION_CLAUSE,
+            "ai_data_flow": AI_DATA_FLOW_CLAUSE,
+        },
     }
 
 

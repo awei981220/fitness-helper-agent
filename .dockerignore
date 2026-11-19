@@ -1,0 +1,14 @@
+# R-35-17：收窄 Docker build context——密钥、证书、依赖与产物
+# 不进入构建上下文（即使未 COPY，也不应被传输到 Docker 守护进程）。
+.git
+.env
+.env.staging
+deploy/staging/.env
+deploy/staging/certs
+**/node_modules
+frontend/dist
+**/__pycache__
+**/.pytest_cache
+*.pyc
+docs/评审
+docs/staging冒烟

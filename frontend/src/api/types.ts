@@ -10,6 +10,11 @@ export interface AccountInfo {
   consent_version: string | null;
   privacy_policy_version: string;
   consent_up_to_date: boolean;
+  /** v1.2 政策增量条款全文（后端单一事实源下发，前端只渲染） */
+  privacy_clauses?: {
+    message_retention: string;
+    ai_data_flow: string;
+  };
 }
 
 export interface TokenResponse {

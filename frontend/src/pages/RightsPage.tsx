@@ -89,6 +89,18 @@ export default function RightsPage() {
             ? "你的同意已覆盖当前版本。"
             : "你的同意尚未覆盖当前版本，请重新确认。"}
         </p>
+        {user && user.privacy_clauses && (
+          <div className="small muted" style={{ textAlign: "left" }}>
+            <p style={{ marginBottom: 4 }}>
+              <strong>消息保留（v1.1 起）：</strong>
+              {user.privacy_clauses.message_retention}
+            </p>
+            <p style={{ marginBottom: 4 }}>
+              <strong>外部 AI 处理（v1.2 起）：</strong>
+              {user.privacy_clauses.ai_data_flow}
+            </p>
+          </div>
+        )}
         <button className="btn" onClick={giveConsent}>同意当前版本</button>
       </div>
 

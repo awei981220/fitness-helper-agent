@@ -59,6 +59,11 @@ services:
       # --build-arg VITE_API_BASE=http://localhost:8000
     ports:
       - "8080:80"
+      - "8443:443"     # R-35-03：staging TLS（自签证书，生产用真实 CA）
+    volumes:
+      # 自签证书由 scripts/gen_staging_cert.py 生成（git 忽略），
+      # 只读挂载；生产环境替换为真实证书/托管 LB 终止 TLS
+      - ./certs:/etc/nginx/certs:ro
     depends_on:
       - api
 
