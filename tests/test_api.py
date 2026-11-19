@@ -33,6 +33,7 @@ from agent.llm import ScriptedLLM
 from agent.safety import assess_and_record
 from api.config import ApiSettings
 from api.main import create_app
+from api.privacy import PRIVACY_POLICY_VERSION
 from api.secrets import SecretStore
 from api.security import issue_token_pair
 from storage import repository as repo
@@ -119,7 +120,8 @@ class ApiTestBase(unittest.TestCase):
 
     def register(self, username: str, password: str = "password-123") -> dict:
         r = self.client.post("/api/v1/auth/register",
-                             json={"username": username, "password": password})
+                             json={"username": username, "password": password,
+                                   "consent_version": PRIVACY_POLICY_VERSION})
         self.assertEqual(r.status_code, 200, r.text)
         return r.json()
 
@@ -146,7 +148,8 @@ class TestAuthLifecycle(ApiTestBase):
     def test_register_returns_tokens_and_http_only_cookie(self):
         r = self.client.post(
             "/api/v1/auth/register",
-            json={"username": "alice", "password": "password-123"})
+            json={"username": "alice", "password": "password-123",
+                  "consent_version": PRIVACY_POLICY_VERSION})
         self.assertEqual(r.status_code, 200, r.text)
         body = r.json()
         self.assertIn("access_token", body)
@@ -164,6 +167,19 @@ class TestAuthLifecycle(ApiTestBase):
             json={"username": "alice", "password": "password-456"})
         self.assertEqual(r.status_code, 409, r.text)
         self.assertEqual(r.json()["error"]["code"], "conflict")
+
+    def test_register_requires_current_consent_version(self):
+        # R-35-01：注册必须显式同意当前政策版本（含外部 AI 条款）；
+        # 缺省/旧版本一律 422 validation_failed
+        for payload in ({"username": "noconsent", "password": "password-123"},
+                        {"username": "stale", "password": "password-123",
+                         "consent_version": "1.1"}):
+            r = self.client.post("/api/v1/auth/register", json=payload)
+            self.assertEqual(r.status_code, 422, f"{payload}: {r.text}")
+            self.assertEqual(r.json()["error"]["code"], "validation_failed")
+        # 用户名不得被失败的注册占用
+        self.assertIsNone(repo.get_user_by_username("noconsent"))
+        self.assertIsNone(repo.get_user_by_username("stale"))
 
     def test_login_wrong_password_unauthorized(self):
         self.register("alice")
@@ -274,16 +290,16 @@ class TestSoftDeleteAndConsent(ApiTestBase):
         tokens = self.register("alice")
         headers = {"Authorization": f"Bearer {tokens['access_token']}"}
         # R-2B-25：同意版本走 JSON body（不进 URL）；R-2C-06：只接受
-        # 当前政策版本（api.privacy.PRIVACY_POLICY_VERSION = "1.1"）
+        # 当前政策版本（api.privacy.PRIVACY_POLICY_VERSION = "1.2"）
         stale = self.client.post("/api/v1/account/consent", headers=headers,
-                                 json={"version": "v1.2"})
+                                 json={"version": "v1.3"})
         self.assertEqual(stale.status_code, 422, stale.text)
         r = self.client.post("/api/v1/account/consent", headers=headers,
-                             json={"version": "1.1"})
+                             json={"version": "1.2"})
         self.assertEqual(r.status_code, 204, r.text)
         account = self.client.get("/api/v1/account", headers=headers)
-        self.assertEqual(account.json()["consent_version"], "1.1")
-        self.assertEqual(account.json()["privacy_policy_version"], "1.1")
+        self.assertEqual(account.json()["consent_version"], "1.2")
+        self.assertEqual(account.json()["privacy_policy_version"], "1.2")
         self.assertTrue(account.json()["consent_up_to_date"])
 
 

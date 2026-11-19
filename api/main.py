@@ -23,7 +23,9 @@ from storage.engine import EngineFactory
 from api.config import APP_VERSION, ApiSettings, load_settings
 from api.deps import configure_limiters
 from api.errors import register_exception_handlers
-from api.privacy import PRIVACY_POLICY_VERSION
+from api.privacy import (
+    AI_DATA_FLOW_CLAUSE, MESSAGE_RETENTION_CLAUSE, PRIVACY_POLICY_VERSION,
+)
 from api.routes import account, auth, body, chat, checkins, diet, export
 from api.routes import memories, plans, profile, trends
 
@@ -70,8 +72,13 @@ def create_app(settings: ApiSettings | None = None,
     async def healthz() -> dict:
         # R-FE-08：政策版本随健康检查下发，前后端单一事实源
         # （api.privacy.PRIVACY_POLICY_VERSION），前端不再硬编码
+        # R-35-01：条款全文一并在 healthz 下发（公开信息），注册页在
+        # 勾选同意前即可阅读外部 AI 处理条款，无需先注册登录
         # R-LLM-14：version 取 config.APP_VERSION 单一事实源
         return {"status": "ok", "version": APP_VERSION,
-                "privacy_policy_version": PRIVACY_POLICY_VERSION}
+                "privacy_policy_version": PRIVACY_POLICY_VERSION,
+                "privacy_clauses": {
+                    "message_retention": MESSAGE_RETENTION_CLAUSE,
+                    "ai_data_flow": AI_DATA_FLOW_CLAUSE}}
 
     return app

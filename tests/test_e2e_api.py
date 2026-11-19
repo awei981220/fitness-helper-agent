@@ -150,7 +150,7 @@ class E2ETestBase(unittest.TestCase):
     # -- 旅程级辅助 -----------------------------------------------------
 
     def register(self, username: str, password: str = "password-123",
-                 consent_version: str = "1.1") -> dict:
+                 consent_version: str = "1.2") -> dict:
         r = self.client.post("/api/v1/auth/register",
                              json={"username": username,
                                    "password": password,
@@ -217,7 +217,7 @@ class TestE2ENewUserJourney(E2ETestBase):
         self.client = self.make_client(llm=self.llm)
 
     def test_full_journey(self):
-        # 注册（consent 1.1）→ access token 下发、refresh 走 httpOnly Cookie
+        # 注册（consent 1.2）→ access token 下发、refresh 走 httpOnly Cookie
         tokens = self.register("journey")
         self.assertIn("access_token", tokens)
         self.assertNotIn("refresh_token", tokens)   # 仅 Cookie 下发
@@ -388,12 +388,14 @@ class TestE2EDataRights(E2ETestBase):
 
     def test_consent_reconfirm_soft_delete_restore(self):
         client = self.make_client(llm=ScriptedLLM())
-        self.register("alice", consent_version="1.0")
+        self.register("alice", consent_version="1.2")
         headers = self.auth_headers("alice")
 
-        # 政策升版（模拟后端 PRIVACY_POLICY_VERSION=1.1）→ 旧同意失覆盖
+        # 政策升版（PRIVACY_POLICY_VERSION=1.2）→ 存量 1.1 用户失覆盖：
+        # 注册路由已拒绝旧版本，用 repo 直改模拟存量用户
+        repo.record_consent(repo.get_user_by_username("alice").id, "1.1")
         r = client.post("/api/v1/account/consent", headers=headers,
-                        json={"version": "1.1"})
+                        json={"version": "1.2"})
         self.assertEqual(r.status_code, 204, r.text)
 
         # 软删 → 即刻无法登录/访问
@@ -415,6 +417,30 @@ class TestE2EDataRights(E2ETestBase):
         r = client.post("/api/v1/auth/refresh",
                         headers=self.csrf_headers())
         self.assertEqual(r.status_code, 200, r.text)
+
+    def test_chat_blocked_until_consent_current(self):
+        """R-35-01：对话会把健康信息发给外部 AI 供应商——同意必须覆盖
+
+        当前政策版本。存量失覆盖用户登录可用（读类端点不阻断），
+        POST /chat 一律 403；重新同意后恢复。"""
+        client = self.make_client(llm=ScriptedLLM())
+        self.register("alice")          # 注册即同意当前版本（1.2）
+        headers = self.auth_headers("alice")
+        # 模拟政策升版后的存量用户：直改库把同意降回 1.1
+        repo.record_consent(repo.get_user_by_username("alice").id, "1.1")
+
+        r = client.post("/api/v1/chat", headers=headers,
+                        json={"text": "你好"})
+        self.assertEqual(r.status_code, 403, r.text)
+        self.assertEqual(r.json()["error"]["code"], "forbidden")
+
+        # 重新同意当前版本 → 对话放行（会话经 SSE 建链，此处只验门）
+        r = client.post("/api/v1/account/consent", headers=headers,
+                        json={"version": "1.2"})
+        self.assertEqual(r.status_code, 204, r.text)
+        with client.stream("POST", "/api/v1/chat", headers=headers,
+                           json={"text": "你好"}) as s:
+            self.assertEqual(s.status_code, 200, s.read().decode()[:200])
 
 
 if __name__ == "__main__":

@@ -39,6 +39,7 @@ from agent.llm import ScriptedLLM
 from agent.safety import assess_and_record
 from api.config import ApiSettings
 from api.main import create_app
+from api.privacy import PRIVACY_POLICY_VERSION
 from api.secrets import SecretStore
 from storage import repository as repo
 from storage.engine import init_db
@@ -122,7 +123,9 @@ class FixpackTestBase(unittest.TestCase):
     def register(self, username: str, password: str = "password-123") -> dict:
         r = self.client.post("/api/v1/auth/register",
                              json={"username": username,
-                                   "password": password})
+                                   "password": password,
+                                   "consent_version":
+                                       PRIVACY_POLICY_VERSION})
         self.assertEqual(r.status_code, 200, r.text)
         return r.json()
 

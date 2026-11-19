@@ -168,7 +168,12 @@ export { API_BASE };
  * （api.privacy.PRIVACY_POLICY_VERSION），前端不再硬编码，
  * 后端升版后注册/同意自动跟随。模块级缓存，启动取一次。 */
 let policyVersionCache: string | null = null;
+let policyClausesCache: {
+  message_retention: string; ai_data_flow: string;
+} | null = null;
 
+/** 返回 [版本, 条款]；条款为公开信息（healthz 下发），注册页同意
+ * 前即可阅读外部 AI 处理条款（R-35-01）。 */
 export async function getPolicyVersion(): Promise<string> {
   if (policyVersionCache) return policyVersionCache;
   const res = await fetch(`${API_BASE}/healthz`, { credentials: "include" });
@@ -178,7 +183,14 @@ export async function getPolicyVersion(): Promise<string> {
   }
   const body = await res.json();
   policyVersionCache = String(body.privacy_policy_version ?? "");
+  policyClausesCache = body.privacy_clauses ?? null;
   return policyVersionCache;
+}
+
+export function getPolicyClauses(): {
+  message_retention: string; ai_data_flow: string;
+} | null {
+  return policyClausesCache;
 }
 
 /**

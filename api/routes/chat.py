@@ -23,8 +23,10 @@ from agent import FitnessAgent
 from agent.events import AgentEvent, HeartbeatEvent
 from storage import repository as repo
 from storage.engine import EngineFactory
+from storage.errors import PermissionDeniedError
 
 from api.deps import get_factory, rate_limit, rls_context
+from api.privacy import PRIVACY_POLICY_VERSION
 from api.schemas import ChatRequest
 
 router = APIRouter(prefix="/chat", tags=["chat"])
@@ -82,6 +84,12 @@ async def _stream(agent: FitnessAgent, user_id: int, session_id: int,
 async def chat(payload: ChatRequest, request: Request,
                user=Depends(rls_context),
                factory: EngineFactory | None = Depends(get_factory)):
+    # R-35-01：对话会把健康信息发给外部 AI 供应商——同意必须覆盖
+    # 当前政策版本（v1.2 外部 AI 数据流向条款），否则 403 阻断
+    if user.consent_version != PRIVACY_POLICY_VERSION:
+        raise PermissionDeniedError(
+            "隐私同意未覆盖当前版本（含外部 AI 处理条款），"
+            "请在数据权利页重新同意后再使用对话功能")
     session_id = payload.session_id
     if session_id is None:
         session_id = repo.create_session(user.id, factory=factory)

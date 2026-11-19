@@ -13,9 +13,10 @@ from fastapi import APIRouter, Depends, Request, Response
 
 from storage import repository as repo
 from storage.engine import EngineFactory
-from storage.errors import ConflictError
+from storage.errors import ConflictError, DomainError
 
 from api.config import ApiSettings
+from api.privacy import PRIVACY_POLICY_VERSION
 from api.deps import (
     csrf_protect, get_factory, get_settings, rate_limit,
 )
@@ -57,6 +58,12 @@ def register(payload: RegisterRequest, request: Request,
     dto = repo.get_user_by_username(payload.username, factory=factory)
     if dto is not None:
         raise ConflictError("用户名已被注册")
+    # R-35-01：注册必须显式同意**当前**政策版本——缺省/旧版本一律 422，
+    # 避免用户在未看到外部 AI 条款的情况下把健康数据发给供应商
+    if payload.consent_version != PRIVACY_POLICY_VERSION:
+        raise DomainError(
+            f"注册需同意当前隐私政策版本（{PRIVACY_POLICY_VERSION}），"
+            "请在注册页阅读外部 AI 处理条款后勾选同意")
     user_id = repo.create_user(payload.username, hash_password(payload.password),
                                timezone=payload.timezone,
                                consent_version=payload.consent_version,

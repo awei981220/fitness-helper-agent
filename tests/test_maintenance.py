@@ -41,7 +41,8 @@ from fastapi.testclient import TestClient  # noqa: E402
 from agent.llm import ScriptedLLM  # noqa: E402
 from api.main import create_app  # noqa: E402
 from api.privacy import (  # noqa: E402
-    MESSAGE_RETENTION_CLAUSE, MESSAGE_RETENTION_DAYS, PRIVACY_POLICY_VERSION,
+    AI_DATA_FLOW_CLAUSE, MESSAGE_RETENTION_CLAUSE, MESSAGE_RETENTION_DAYS,
+    PRIVACY_POLICY_VERSION,
 )
 from api.secrets import SecretStore  # noqa: E402
 from maintenance import MaintenanceLockError, run_maintenance  # noqa: E402
@@ -703,18 +704,28 @@ class TestMaintenanceCli(MaintenanceTestBase):
 
 class TestPrivacyPolicyVisible(MaintenanceTestBase):
     def test_policy_version_bumped_and_clause_covers_retention(self):
-        self.assertEqual(PRIVACY_POLICY_VERSION, "1.1")
+        self.assertEqual(PRIVACY_POLICY_VERSION, "1.2")
         self.assertEqual(MESSAGE_RETENTION_DAYS,
                          repo.MESSAGE_RETENTION_DAYS)
         self.assertIn("180 天", MESSAGE_RETENTION_CLAUSE)
         self.assertIn("归档删除", MESSAGE_RETENTION_CLAUSE)
         self.assertIn("账号删除", MESSAGE_RETENTION_CLAUSE)
 
+    def test_v12_ai_data_flow_clause_covers_supplier_terms(self):
+        """v1.2 外部 AI 条款：供应商名称、处理目的、无零留存口径、
+        口令/令牌不出域——用户知情同意的最小完备集。"""
+        self.assertIn("MiniMax", AI_DATA_FLOW_CLAUSE)
+        self.assertIn("提升算法", AI_DATA_FLOW_CLAUSE)
+        self.assertIn("零留存", AI_DATA_FLOW_CLAUSE)
+        self.assertIn("口令", AI_DATA_FLOW_CLAUSE)
+        self.assertIn("导出", AI_DATA_FLOW_CLAUSE)   # 不同意时的权利出口
+
     def test_account_info_contains_message_retention_days(self):
         client = TestClient(create_app(settings=_settings(), llm=ScriptedLLM()))
         r = client.post("/api/v1/auth/register",
                         json={"username": "alice",
-                              "password": "password-123"})
+                              "password": "password-123",
+                              "consent_version": PRIVACY_POLICY_VERSION})
         self.assertEqual(r.status_code, 200, r.text)
         headers = {"Authorization": f"Bearer {r.json()['access_token']}"}
         r = client.get("/api/v1/account", headers=headers)
@@ -729,20 +740,30 @@ class TestPrivacyPolicyVisible(MaintenanceTestBase):
         client = TestClient(create_app(settings=_settings(), llm=ScriptedLLM()))
         r = client.post("/api/v1/auth/register",
                         json={"username": "alice",
-                              "password": "password-123"})
+                              "password": "password-123",
+                              "consent_version": PRIVACY_POLICY_VERSION})
         self.assertEqual(r.status_code, 200, r.text)
         headers = {"Authorization": f"Bearer {r.json()['access_token']}"}
         r = client.get("/api/v1/account", headers=headers)
-        self.assertEqual(r.json()["privacy_policy_version"], "1.1")
+        self.assertEqual(r.json()["privacy_policy_version"], "1.2")
+        # R-35-01：注册即同意当前版本；存量旧版本用户用 repo 直改模拟
+        # （注册路由已拒绝旧版本，API 路径无法再产出失覆盖用户）
+        self.assertTrue(r.json()["consent_up_to_date"])
+        repo.record_consent(repo.get_user_by_username("alice").id, "1.1")
+        r = client.get("/api/v1/account", headers=headers)
         self.assertFalse(r.json()["consent_up_to_date"])
+        # v1.2：政策增量条款随账户信息下发（前端知情同意载体）
+        clauses = r.json()["privacy_clauses"]
+        self.assertIn("180 天", clauses["message_retention"])
+        self.assertIn("MiniMax", clauses["ai_data_flow"])
         # 记录当前版本同意 → up_to_date 翻转
-        r = client.post("/api/v1/account/consent", json={"version": "1.1"},
+        r = client.post("/api/v1/account/consent", json={"version": "1.2"},
                         headers=headers)
         self.assertEqual(r.status_code, 204, r.text)
         r = client.get("/api/v1/account", headers=headers)
         self.assertTrue(r.json()["consent_up_to_date"])
         # 旧/未知版本显式拒绝（validation_failed / 422）
-        for stale in ("1.0", "2.0", "v1.1"):
+        for stale in ("1.0", "1.1", "2.0", "v1.1"):
             r = client.post("/api/v1/account/consent",
                             json={"version": stale}, headers=headers)
             self.assertEqual(r.status_code, 422, f"{stale}: {r.text}")
@@ -757,7 +778,8 @@ class TestCloseEndpoint(MaintenanceTestBase):
         client = TestClient(create_app(settings=_settings(), llm=ScriptedLLM()))
         r = client.post("/api/v1/auth/register",
                         json={"username": "alice",
-                              "password": "password-123"})
+                              "password": "password-123",
+                              "consent_version": PRIVACY_POLICY_VERSION})
         self.assertEqual(r.status_code, 200, r.text)
         return client, {"Authorization": f"Bearer {r.json()['access_token']}"}
 
@@ -787,7 +809,9 @@ class TestCloseEndpoint(MaintenanceTestBase):
     def _bob_token(self) -> str:
         client = TestClient(create_app(settings=_settings(), llm=ScriptedLLM()))
         r = client.post("/api/v1/auth/register",
-                        json={"username": "bob", "password": "password-123"})
+                        json={"username": "bob",
+                              "password": "password-123",
+                              "consent_version": PRIVACY_POLICY_VERSION})
         self.assertEqual(r.status_code, 200, r.text)
         return f"Bearer {r.json()['access_token']}"
 
