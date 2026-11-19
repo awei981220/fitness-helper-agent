@@ -41,11 +41,16 @@ class ErrorEvent(BaseModel):
 
 class DoneEvent(BaseModel):
     """流结束。finish_reason：plan（计划生成）/ chat（问答）/
-    intake_question / intake_retry / refused（红线或校验拒绝）/ error。"""
+    intake_question / intake_retry / refused（红线或校验拒绝）/ error。
+
+    usage：本次对话消耗的 token 用量（R-35-14，供应商返回的
+    prompt_tokens/completion_tokens），仅真实适配器可提供；
+    ScriptedLLM 等离线实现为 None——冒烟报告按此估算费用。"""
     type: Literal["done"] = "done"
     finish_reason: str
     text: str = ""
     trace_id: str = ""
+    usage: dict | None = None
 
 
 class CancelledEvent(BaseModel):

@@ -70,6 +70,11 @@ class FitnessAgent:
         self._cancelled: set[tuple[int, int]] = set()
         self._active: set[tuple[int, int]] = set()  # R-2B-27 在途编排 key
 
+    def _llm_usage(self) -> dict | None:
+        """R-35-14：取最近一次 LLM 调用的 token 用量（真实适配器经
+        last_usage 透出；离线实现返回 None），写入 DoneEvent.usage。"""
+        return getattr(self._llm, "last_usage", None)
+
     # ------------------------------------------------------------------
     # 取消（B2-3 item 6）
     # ------------------------------------------------------------------
@@ -410,7 +415,7 @@ class FitnessAgent:
             await self._run(repo.append_message, session_id, user_id,
                             "assistant", out, factory=self._factory)
             yield DoneEvent(finish_reason="refused", text=out,
-                            trace_id=trace_id)
+                            trace_id=trace_id, usage=self._llm_usage())
             return
         # R-2B-25：文案校验通过后才落库——拒答时不留下"已生成"状态
         yield ToolStartEvent(name="create_plan",
@@ -422,7 +427,8 @@ class FitnessAgent:
         yield TokenEvent(token=draft)
         await self._run(repo.append_message, session_id, user_id,
                         "assistant", draft, factory=self._factory)
-        yield DoneEvent(finish_reason="plan", text=draft, trace_id=trace_id)
+        yield DoneEvent(finish_reason="plan", text=draft,
+                        trace_id=trace_id, usage=self._llm_usage())
 
     async def _chat(self, user_id, session_id, text, facts, plan,
                     trace_id, key):
@@ -484,12 +490,13 @@ class FitnessAgent:
             await self._run(repo.append_message, session_id, user_id,
                             "assistant", out, factory=self._factory)
             yield DoneEvent(finish_reason="refused", text=out,
-                            trace_id=trace_id)
+                            trace_id=trace_id, usage=self._llm_usage())
             return
         yield TokenEvent(token=draft)
         await self._run(repo.append_message, session_id, user_id,
                         "assistant", draft, factory=self._factory)
-        yield DoneEvent(finish_reason="chat", text=draft, trace_id=trace_id)
+        yield DoneEvent(finish_reason="chat", text=draft,
+                        trace_id=trace_id, usage=self._llm_usage())
 
 
 class AgentPort(Protocol):

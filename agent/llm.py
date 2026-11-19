@@ -184,6 +184,9 @@ class OpenAICompatibleLLM:
         self._owns_client = client is None
         # R-LLM-09：惰性建连加锁，防并发首次调用各建一个、泄漏一个
         self._client_lock = asyncio.Lock()
+        # R-35-14：最近一次调用的 token 用量（供应商 usage 原文），
+        # 供编排层写入 DoneEvent.usage 供 staging 冒烟报告估算费用
+        self.last_usage: dict | None = None
 
     async def aclose(self) -> None:
         """应用关闭时释放连接池（lifespan 调用；仅关闭自建的 client，
@@ -331,6 +334,7 @@ class OpenAICompatibleLLM:
         # 上层，否则思考中的无来源数字会触发输出校验误伤重写
         text = _strip_think(text)
         usage = body.get("usage") or {}
+        self.last_usage = usage   # R-35-14：透出供 DoneEvent.usage
         spent = (usage.get("prompt_tokens") or 0) + \
                 (usage.get("completion_tokens") or 0)
         self._consume_budget(spent)

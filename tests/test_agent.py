@@ -419,6 +419,46 @@ class TestPromptInjectionDefense(AgentTestBase):
         self.assertIn("系统密码", system)
 
 
+class TestUsagePropagation(AgentTestBase):
+    """R-35-14：LLM token 用量（usage）透出链路。
+
+    真实适配器把供应商 usage 存 last_usage → 编排层写入
+    DoneEvent.usage → staging 冒烟报告按单价估算费用；
+    离线实现（ScriptedLLM）无 last_usage，usage 为 None。
+    """
+
+    def _agent_ready_for_chat(self, llm) -> FitnessAgent:
+        profile = self.save_valid_profile()
+        plan_json = build_plan_json(
+            profile, repo.list_exercises(exclude_contraindications=[]))
+        repo.create_plan(self.uid, plan_json)
+        assess_and_record(self.uid, profile, source="agent")
+        return self.make_agent(llm)
+
+    def test_done_event_carries_llm_usage(self):
+        class _UsageLLM(ScriptedLLM):
+            # 模拟真实适配器：每次调用后暴露 last_usage
+            async def complete(self, system, messages, *, context=None):
+                self.last_usage = {"prompt_tokens": 123,
+                                   "completion_tokens": 45}
+                return await super().complete(system, messages,
+                                              context=context)
+
+        agent = self._agent_ready_for_chat(
+            _UsageLLM([f"睡眠建议回复。{DISCLAIMER}"]))
+        done = self.finish(self.run_agent(agent, "给点睡眠建议"))
+        self.assertEqual(done.finish_reason, "chat")
+        self.assertEqual(done.usage, {"prompt_tokens": 123,
+                                      "completion_tokens": 45})
+
+    def test_done_event_usage_none_for_offline_llm(self):
+        agent = self._agent_ready_for_chat(
+            ScriptedLLM([f"睡眠建议回复。{DISCLAIMER}"]))
+        done = self.finish(self.run_agent(agent, "给点睡眠建议"))
+        self.assertEqual(done.finish_reason, "chat")
+        self.assertIsNone(done.usage)
+
+
 class TestPlanWriteValidation(AgentTestBase):
     def test_build_plan_validates_and_rejects_tampering(self):
         profile = _valid_profile()

@@ -116,6 +116,16 @@ class OpenAICompatTest(unittest.TestCase):
         out = self.complete(self.make_llm(handler))
         self.assertEqual(out, "最终回答")   # strip + 思考内容不外露
 
+    def test_usage_exposed_as_last_usage(self):
+        # R-35-14：供应商 usage 透存 last_usage，供编排层写入
+        # DoneEvent.usage（staging 冒烟报告按此估算费用）
+        llm = self.make_llm(lambda request: _json_response(
+            "ok", prompt_tokens=321, completion_tokens=65))
+        self.complete(llm)
+        self.assertEqual(llm.last_usage, {
+            "prompt_tokens": 321, "completion_tokens": 65,
+            "total_tokens": 386})
+
     def test_retry_on_429_then_success(self):
         calls = {"n": 0}
 
