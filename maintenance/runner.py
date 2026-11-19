@@ -26,6 +26,8 @@ TASKS: tuple[str, ...] = (
     "purge_expired_refresh_tokens",
     "purge_expired_revoked_tokens",
     "archive_stale_sessions",
+    # R-M2-08：已决记忆候选到期物理清除（180 天口径，pending 不清）
+    "purge_decided_memory_candidates",
 )
 
 LOCK_FILE_NAME = ".fitness_maintenance.lock"

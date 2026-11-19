@@ -772,3 +772,158 @@ class TestIdempotencyEviction(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMemoryCandidates(ApiTestBase):
+    """④ 记忆写入 B：候选列表 / 确认 / 拒绝端点。
+
+    - GET /memories/candidates：仅本人 pending；
+    - accept：写入正式记忆（source=agent，confidence=候选值）并失效
+      快照；查重命中已有条目时关联置 accepted（幂等友好，不 409）；
+    - decline：204，候选留审计痕；
+    - 重复决选 → 409；跨用户 → 404（仓储层收口）。
+    """
+
+    def _mk(self, uid: int, content: str = "偏好晚间训练") -> int:
+        sid = repo.create_session(uid)
+        return repo.add_memory_candidate(uid, sid, "preference", content,
+                                         confidence=0.7)
+
+    def test_list_candidates_pending_only(self):
+        headers = self.auth("alice")
+        uid = self._uid("alice")
+        cid = self._mk(uid)
+        repo.decide_memory_candidate(uid, cid, "declined")
+        self._mk(uid, "偏好早晨空腹有氧")
+        r = self.client.get("/api/v1/memories/candidates", headers=headers)
+        self.assertEqual(r.status_code, 200, r.text)
+        items = r.json()["items"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["content"], "偏好早晨空腹有氧")
+        self.assertEqual(items[0]["kind"], "preference")
+
+    def test_accept_writes_agent_sourced_memory(self):
+        headers = self.auth("alice")
+        uid = self._uid("alice")
+        cid = self._mk(uid)
+        r = self.client.post(
+            f"/api/v1/memories/candidates/{cid}/accept", headers=headers)
+        self.assertEqual(r.status_code, 201, r.text)
+        entry_id = r.json()["entry_id"]
+        entries = repo.list_memory_entries(uid)
+        hit = [e for e in entries if e["id"] == entry_id]
+        self.assertEqual(len(hit), 1)
+        self.assertEqual(hit[0]["source"], "agent")
+        self.assertEqual(hit[0]["confidence"], 0.7)
+        # 候选已决，不再出现在 pending 列表
+        r2 = self.client.get("/api/v1/memories/candidates", headers=headers)
+        self.assertEqual(r2.json()["items"], [])
+
+    def test_accept_dedupes_existing_entry(self):
+        headers = self.auth("alice")
+        uid = self._uid("alice")
+        existing = repo.add_memory_entry(uid, kind="preference",
+                                         content="偏好晚间训练",
+                                         source="user", confidence=1.0)
+        cid = self._mk(uid)
+        r = self.client.post(
+            f"/api/v1/memories/candidates/{cid}/accept", headers=headers)
+        self.assertEqual(r.status_code, 201, r.text)
+        self.assertEqual(r.json()["entry_id"], existing)  # 关联已有条目
+        # 未产生重复条目
+        entries = repo.list_memory_entries(uid)
+        self.assertEqual(
+            [e for e in entries if e["content"] == "偏好晚间训练"],
+            [e for e in entries if e["id"] == existing])
+
+    def test_decline_returns_204(self):
+        headers = self.auth("alice")
+        uid = self._uid("alice")
+        cid = self._mk(uid)
+        r = self.client.post(
+            f"/api/v1/memories/candidates/{cid}/decline", headers=headers)
+        self.assertEqual(r.status_code, 204, r.text)
+        self.assertEqual(repo.list_pending_candidates(uid), [])
+        self.assertEqual(repo.list_memory_entries(uid), [])
+
+    def test_double_decide_conflict(self):
+        headers = self.auth("alice")
+        uid = self._uid("alice")
+        cid = self._mk(uid)
+        r1 = self.client.post(
+            f"/api/v1/memories/candidates/{cid}/accept", headers=headers)
+        self.assertEqual(r1.status_code, 201, r1.text)
+        r2 = self.client.post(
+            f"/api/v1/memories/candidates/{cid}/decline", headers=headers)
+        self.assertEqual(r2.status_code, 409, r2.text)
+
+    def test_cross_user_candidate_not_found(self):
+        tokens_a = self.register("alice")
+        self.register("bob")
+        cid = self._mk(self._uid("bob"))
+        headers_a = {"Authorization":
+                     f"Bearer {tokens_a['access_token']}"}
+        r = self.client.post(
+            f"/api/v1/memories/candidates/{cid}/decline", headers=headers_a)
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(r.json()["error"]["code"], "not_found")
+
+
+class TestMemoryCandidateFixR2M2(ApiTestBase):
+    """④ 复审修复 R-M2-01/02：accept 原子性 + 候选纳入导出。
+
+    - accept 已 declined 候选 → 409 且绝不先建记忆（无孤儿条目）；
+    - accept 已 accepted 且其记忆已删的候选 → 409 且不新建孤儿条目；
+    - export JSON 含 memory_candidates（pending + declined 审计痕）。
+    """
+
+    def _mk(self, uid: int, content: str = "偏好晚间训练") -> int:
+        sid = repo.create_session(uid)
+        return repo.add_memory_candidate(uid, sid, "preference", content)
+
+    def test_accept_declined_candidate_no_orphan_entry(self):
+        headers = self.auth("alice")
+        uid = self._uid("alice")
+        cid = self._mk(uid)
+        r = self.client.post(
+            f"/api/v1/memories/candidates/{cid}/decline", headers=headers)
+        self.assertEqual(r.status_code, 204, r.text)
+        r = self.client.post(
+            f"/api/v1/memories/candidates/{cid}/accept", headers=headers)
+        self.assertEqual(r.status_code, 409, r.text)
+        # 原子性：先建记忆再 409 的窗口必须不存在
+        self.assertEqual(repo.list_memory_entries(uid), [])
+
+    def test_accept_accepted_with_deleted_memory_no_orphan(self):
+        headers = self.auth("alice")
+        uid = self._uid("alice")
+        cid = self._mk(uid)
+        r = self.client.post(
+            f"/api/v1/memories/candidates/{cid}/accept", headers=headers)
+        self.assertEqual(r.status_code, 201, r.text)
+        entry_id = r.json()["entry_id"]
+        repo.delete_memory(uid, entry_id, deleted_by="user")
+        # 候选已 accepted（状态机一次性）→ 再 accept 响亮 409，
+        # 且不得因其记忆被删而新建孤儿条目
+        r = self.client.post(
+            f"/api/v1/memories/candidates/{cid}/accept", headers=headers)
+        self.assertEqual(r.status_code, 409, r.text)
+        live = [e for e in repo.list_memory_entries(uid)
+                if e["deleted_at"] is None]
+        self.assertEqual(live, [])
+
+    def test_export_contains_memory_candidates(self):
+        headers = self.auth("alice")
+        uid = self._uid("alice")
+        cid_pending = self._mk(uid, "偏好早晨空腹有氧")
+        cid_declined = self._mk(uid, "不喜跑步")
+        repo.decide_memory_candidate(uid, cid_declined, "declined")
+        r = self.client.get("/api/v1/export", headers=headers)
+        self.assertEqual(r.status_code, 200, r.text)
+        cands = r.json().get("memory_candidates")
+        self.assertIsNotNone(cands)
+        by_id = {c["candidate_id"]: c for c in cands}
+        self.assertIn(cid_pending, by_id)
+        self.assertIn(cid_declined, by_id)
+        self.assertEqual(by_id[cid_pending]["status"], "pending")
+        self.assertEqual(by_id[cid_declined]["status"], "declined")

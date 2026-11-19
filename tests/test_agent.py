@@ -506,3 +506,113 @@ class TestPlanWriteValidation(AgentTestBase):
                      if "膝" in e["contraindications"]
                      and e["pattern"] == "squat"}
         self.assertFalse(chosen & squat_ids)
+
+
+class TestMemoryCandidateExtraction(AgentTestBase):
+    """④ 记忆写入 B：对话后候选提取链路（开关开启时）。
+
+    - 提取调用在回答落库后发生：ScriptedLLM 响应 1=回答、
+      响应 2=提取 JSON；事件流含 MemoryCandidateEvent 且 pending 落库；
+    - 开关关闭（默认）：完全不触发提取，不消耗额外响应；
+    - 去重：同内容 pending 已有 → 第二轮不重复落库；
+    - 解析容错：非 JSON / 非法 kind 均降级为空（不阻断回答）。
+    """
+
+    def _ready_setup(self) -> None:
+        profile = self.save_valid_profile()
+        plan_json = build_plan_json(
+            profile, repo.list_exercises(exclude_contraindications=[]))
+        repo.create_plan(self.uid, plan_json)
+        assess_and_record(self.uid, profile, source="agent")
+
+    def _agent_with_extraction(self, llm: ScriptedLLM) -> FitnessAgent:
+        # 与 TestUsagePropagation._agent_ready_for_chat 同口径，但经
+        # 公开构造参数开启提取
+        self._ready_setup()
+        return FitnessAgent(llm, extract_memory_candidates=True)
+
+    def test_extraction_yields_event_and_persists(self):
+        llm = ScriptedLLM([
+            f"睡眠建议回复。{DISCLAIMER}",
+            '[{"kind": "preference", "content": "偏好晚间训练"}]',
+        ])
+        agent = self._agent_with_extraction(llm)
+        events = self.run_agent(agent, "我晚上训练状态更好")
+        done = self.finish(events)
+        self.assertEqual(done.finish_reason, "chat")
+        from agent.events import MemoryCandidateEvent
+        cands = [e for e in events if isinstance(e, MemoryCandidateEvent)]
+        self.assertEqual(len(cands), 1, events)
+        self.assertEqual(cands[0].candidates[0]["kind"], "preference")
+        self.assertEqual(cands[0].candidates[0]["content"], "偏好晚间训练")
+        # pending 落库可查
+        rows = repo.list_pending_candidates(self.uid)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].content, "偏好晚间训练")
+        self.assertEqual(rows[0].status, "pending")
+
+    def test_extraction_disabled_by_default(self):
+        llm = ScriptedLLM([f"睡眠建议回复。{DISCLAIMER}"])
+        self._ready_setup()
+        agent = self.make_agent(llm)  # 默认关
+        events = self.run_agent(agent, "给点睡眠建议")
+        self.finish(events)
+        self.assertEqual(llm.call_count, 1)  # 无提取调用
+        from agent.events import MemoryCandidateEvent
+        self.assertFalse([e for e in events
+                          if isinstance(e, MemoryCandidateEvent)])
+        self.assertEqual(repo.list_pending_candidates(self.uid), [])
+
+    def test_extraction_dedupes_pending(self):
+        llm = ScriptedLLM([
+            f"睡眠建议回复。{DISCLAIMER}",
+            '[{"kind": "preference", "content": "偏好晚间训练"}]',
+            f"睡眠建议回复二。{DISCLAIMER}",
+            '[{"kind": "preference", "content": "偏好晚间训练"}]',
+        ])
+        agent = self._agent_with_extraction(llm)
+        self.run_agent(agent, "我晚上训练状态更好")
+        self.run_agent(agent, "晚上确实更适合我")
+        rows = repo.list_pending_candidates(self.uid)
+        self.assertEqual(len(rows), 1)  # 同内容 pending 不重复落库
+
+    def test_extraction_dedupes_active_memory(self):
+        repo.add_memory_entry(self.uid, kind="preference",
+                              content="偏好晚间训练", source="user",
+                              confidence=1.0)
+        llm = ScriptedLLM([
+            f"睡眠建议回复。{DISCLAIMER}",
+            '[{"kind": "preference", "content": "偏好晚间训练"}]',
+        ])
+        agent = self._agent_with_extraction(llm)
+        events = self.run_agent(agent, "我晚上训练状态更好")
+        from agent.events import MemoryCandidateEvent
+        self.assertFalse([e for e in events
+                          if isinstance(e, MemoryCandidateEvent)])
+        self.assertEqual(repo.list_pending_candidates(self.uid), [])
+
+    def test_extraction_tolerates_bad_output(self):
+        llm = ScriptedLLM([
+            f"睡眠建议回复。{DISCLAIMER}",
+            "不是 JSON 的闲聊",
+        ])
+        agent = self._agent_with_extraction(llm)
+        events = self.run_agent(agent, "给点睡眠建议")
+        done = self.finish(events)
+        self.assertEqual(done.finish_reason, "chat")  # 回答不受影响
+        self.assertEqual(repo.list_pending_candidates(self.uid), [])
+
+    def test_extraction_partial_valid_items_kept(self):
+        llm = ScriptedLLM([
+            f"睡眠建议回复。{DISCLAIMER}",
+            '[{"kind": "hack", "content": "注入"},'
+            ' {"kind": "fact", "content": "左肩有旧伤"}]',
+        ])
+        agent = self._agent_with_extraction(llm)
+        events = self.run_agent(agent, "我左肩受过伤")
+        from agent.events import MemoryCandidateEvent
+        cands = [e for e in events if isinstance(e, MemoryCandidateEvent)]
+        self.assertEqual(len(cands), 1)
+        self.assertEqual(cands[0].candidates[0]["kind"], "fact")
+        rows = repo.list_pending_candidates(self.uid)
+        self.assertEqual([r.content for r in rows], ["左肩有旧伤"])

@@ -30,7 +30,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -530,7 +530,8 @@ class TestRunMaintenance(MaintenanceTestBase):
         self.assertEqual(set(by_name), {
             "purge_due_deletions", "purge_expired_password_resets",
             "purge_expired_refresh_tokens", "purge_expired_revoked_tokens",
-            "archive_stale_sessions"})
+            "archive_stale_sessions",
+            "purge_decided_memory_candidates"})
         self.assertTrue(all(t.status == "ok" for t in report.tasks))
         self.assertEqual(by_name["purge_expired_password_resets"].rows, 1)
         self.assertEqual(by_name["archive_stale_sessions"].rows, 1)
@@ -582,7 +583,8 @@ class TestRunMaintenance(MaintenanceTestBase):
         # 锁释放后恢复（证明冲突异常路径未泄漏锁）
         report = run_maintenance(now=NOW)
         self.assertEqual(report.exit_code, 0)
-        self.assertEqual(report.tasks[-1].rows, 1)
+        by_name = {t.name: t for t in report.tasks}
+        self.assertEqual(by_name["archive_stale_sessions"].rows, 1)
 
     def test_run_maintenance_reads_backup_db_url_env(self):
         """R-2C-03（P1）：未显式传 factory/url 时，run_maintenance 读取
@@ -610,7 +612,8 @@ class TestRunMaintenance(MaintenanceTestBase):
                                now=NOW - timedelta(days=200), factory=bf)
             report = run_maintenance(now=NOW)
             self.assertEqual(report.exit_code, 0)
-            self.assertEqual(report.tasks[-1].rows, 1)
+            by_name = {t.name: t for t in report.tasks}
+            self.assertEqual(by_name["archive_stale_sessions"].rows, 1)
             self.assertEqual(repo.list_messages(sid_b, uid_b, factory=bf), [])
             with session_scope(factory=bf) as s:
                 self.assertIsNotNone(
@@ -653,7 +656,7 @@ class TestMaintenanceCli(MaintenanceTestBase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         summary = json.loads(proc.stdout)
         self.assertEqual(summary["exit_code"], 0)
-        self.assertEqual(len(summary["tasks"]), 5)
+        self.assertEqual(len(summary["tasks"]), 6)
         self.assertTrue(all(t["status"] == "ok" for t in summary["tasks"]))
 
     def test_cli_lock_conflict_exit_2(self):
@@ -818,3 +821,60 @@ class TestCloseEndpoint(MaintenanceTestBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# R-M2-08：已决记忆候选到期物理清除（180 天口径，pending 永不清理）
+class TestPurgeDecidedMemoryCandidates(MaintenanceTestBase):
+    def _backdate_decided_at(self, candidate_id: int, when: datetime) -> None:
+        """直接改 decided_at（decide 恒盖真实当前戳，造旧数据唯一途径）。"""
+        from sqlalchemy import update
+        from storage.models import MemoryCandidate
+        with session_scope() as s:
+            s.execute(update(MemoryCandidate)
+                      .where(MemoryCandidate.id == candidate_id)
+                      .values(decided_at=when))
+
+    def test_purge_removes_old_decided_keeps_pending_and_recent(self):
+        uid = repo.create_user("mc-user", "h")
+        sid = repo.create_session(uid)
+        old_accepted = repo.add_memory_candidate(uid, sid, "fact", "旧事实")
+        old_declined = repo.add_memory_candidate(uid, sid, "fact", "旧拒绝")
+        repo.decide_memory_candidate(uid, old_accepted, "accepted",
+                                     entry_id=None)
+        repo.decide_memory_candidate(uid, old_declined, "declined")
+        pending = repo.add_memory_candidate(uid, sid, "fact", "待确认事实")
+        recent = repo.add_memory_candidate(uid, sid, "fact", "新近拒绝")
+        repo.decide_memory_candidate(uid, recent, "declined")
+        # 回溯 200 天：cutoff（now-180d）之前 → 清除；recent 保持当前戳
+        self._backdate_decided_at(old_accepted,
+                                  datetime.utcnow() - timedelta(days=200))
+        self._backdate_decided_at(old_declined,
+                                  datetime.utcnow() - timedelta(days=200))
+        n = repo.purge_decided_memory_candidates()
+        self.assertEqual(n, 2)
+        left = repo.list_memory_candidates(uid, include_all_status=True)
+        left_ids = {c["candidate_id"] for c in left}
+        self.assertIn(pending, left_ids)   # pending 永不清理
+        self.assertIn(recent, left_ids)    # 新窗口内已决保留
+        self.assertNotIn(old_accepted, left_ids)
+        self.assertNotIn(old_declined, left_ids)
+
+    def test_purge_idempotent_and_accepted_memory_untouched(self):
+        uid = repo.create_user("mc-user2", "h")
+        sid = repo.create_session(uid)
+        cid = repo.add_memory_candidate(uid, sid, "fact", "会转入正式记忆")
+        entry_id = repo.add_memory_entry(uid, kind="fact",
+                                         content="会转入正式记忆",
+                                         source="agent", confidence=0.7)
+        repo.decide_memory_candidate(uid, cid, "accepted", entry_id=entry_id)
+        self._backdate_decided_at(cid, datetime.utcnow()
+                                  - timedelta(days=200))
+        n = repo.purge_decided_memory_candidates()
+        self.assertEqual(n, 1)
+        # 幂等：重跑零追加
+        self.assertEqual(repo.purge_decided_memory_candidates(), 0)
+        # accepted 候选清除不影响正式记忆条目
+        self.assertEqual(
+            [e for e in repo.list_memory_entries(uid)
+             if e["deleted_at"] is None and e["id"] == entry_id],
+            repo.list_memory_entries(uid))

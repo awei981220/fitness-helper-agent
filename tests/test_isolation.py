@@ -68,6 +68,9 @@ _NO_USER_ID_WHITELIST = {
     # 维护角色调用（G-05），应用角色经 RLS fail-closed 不可执行
     "purge_expired_password_resets", "purge_expired_refresh_tokens",
     "archive_stale_sessions",
+    # R-M2-08：已决记忆候选到期清理——系统级按时间扫描（与
+    # archive_stale_sessions 同类），pending 永不清理
+    "purge_decided_memory_candidates",
 }
 
 
