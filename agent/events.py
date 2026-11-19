@@ -68,8 +68,19 @@ class ReconnectEvent(BaseModel):
     last_event_id: int = 0
 
 
+class MemoryCandidateEvent(BaseModel):
+    """④ 记忆写入 B：Agent 从对话中提取的记忆候选（待用户确认）。
+
+    candidates 每项含 candidate_id/kind/content——落库为 pending 后
+    随事件下发；前端据此提示用户前往记忆页确认，确认/拒绝经
+    POST /memories/candidates/{id}/accept|decline 收口。"""
+    type: Literal["memory_candidate"] = "memory_candidate"
+    candidates: list[dict] = Field(default_factory=list)
+
+
 AgentEvent = Annotated[
     Union[TokenEvent, ToolStartEvent, ToolResultEvent, ErrorEvent,
-          DoneEvent, CancelledEvent, HeartbeatEvent, ReconnectEvent],
+          DoneEvent, CancelledEvent, HeartbeatEvent, ReconnectEvent,
+          MemoryCandidateEvent],
     Field(discriminator="type"),
 ]

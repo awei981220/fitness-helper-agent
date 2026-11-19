@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import uuid
 from dataclasses import asdict
@@ -33,8 +34,8 @@ from tools.profile import (
 
 from agent import guard, plan_builder, safety
 from agent.events import (
-    AgentEvent, CancelledEvent, DoneEvent, ErrorEvent, TokenEvent,
-    ToolResultEvent, ToolStartEvent,
+    AgentEvent, CancelledEvent, DoneEvent, ErrorEvent, MemoryCandidateEvent,
+    TokenEvent, ToolResultEvent, ToolStartEvent,
 )
 from agent.intake import IntakeStateMachine
 from agent.llm import (
@@ -42,8 +43,8 @@ from agent.llm import (
     LLMRateLimitedError, LLMUnavailableError,
 )
 from agent.prompts import (
-    CANONICAL_DISCLAIMER, CHAT_SYSTEM, MEMORY_BLOCK_NOTE, PLAN_SYSTEM,
-    REWRITE_SUFFIX,
+    CANONICAL_DISCLAIMER, CANDIDATE_EXTRACTION_SYSTEM, CHAT_SYSTEM,
+    MEMORY_BLOCK_NOTE, PLAN_SYSTEM, REWRITE_SUFFIX,
 )
 
 logger = logging.getLogger(__name__)
@@ -61,10 +62,14 @@ class FitnessAgent:
 
     def __init__(self, llm: LLMPort, *,
                  factory: EngineFactory | None = None,
-                 token_budget: int = CONTEXT_TOKEN_BUDGET_DEFAULT) -> None:
+                 token_budget: int = CONTEXT_TOKEN_BUDGET_DEFAULT,
+                 extract_memory_candidates: bool = False) -> None:
         self._llm = llm
         self._factory = factory
         self._token_budget = token_budget
+        # ④ 记忆写入 B：候选提取开关——关闭时 _chat 完全不触发提取
+        # （不额外消耗 LLM 响应），测试默认关、生产经 ApiSettings 开启
+        self._extract_candidates = extract_memory_candidates
         self._memory = MemoryManager(factory=factory)  # R-2B-18 注入贯通
         self._intakes: dict[tuple[int, int], IntakeStateMachine] = {}
         self._cancelled: set[tuple[int, int]] = set()
@@ -495,8 +500,114 @@ class FitnessAgent:
         yield TokenEvent(token=draft)
         await self._run(repo.append_message, session_id, user_id,
                         "assistant", draft, factory=self._factory)
+        # ④ 记忆写入 B：回答落库后提取记忆候选（失败降级跳过，不
+        # 阻断本轮回答——候选确认入口在记忆页；开关关闭时完全跳过）
+        candidates = []
+        if self._extract_candidates:
+            candidates = await self._extract_memory_candidates(
+                user_id, session_id, text, trace_id)
+        if candidates:
+            yield MemoryCandidateEvent(candidates=candidates)
         yield DoneEvent(finish_reason="chat", text=draft,
                         trace_id=trace_id, usage=self._llm_usage())
+
+    # ------------------------------------------------------------------
+    # ④ 记忆写入 B：对话后候选提取（LLM 提取 → 去重 → pending 落库）
+    # ------------------------------------------------------------------
+
+    _CANDIDATE_MAX_CONTENT = 200      # 候选内容上限（R-M2-04：候选策略——
+    # 提取的是一句话短事实/偏好，按 prompt ≤60 字产出；与用户显式
+    # 保存的 2000 字上限不同口径，截断在此是兜底防超长，静默截断
+    # 属可接受——候选需用户确认，语义不完整可被拒绝）
+    _CANDIDATE_TRANSCRIPT_TURNS = 8   # 提取输入的最近消息条数（约 4 轮）
+
+    async def _extract_memory_candidates(self, user_id: int, session_id: int,
+                                         text: str, trace_id: str
+                                         ) -> list[dict]:
+        """从本轮对话提取记忆候选并落库 pending，返回可下发的事件载荷。
+
+        降级口径：LLM 调用失败/输出非 JSON/校验全不过——一律跳过
+        （记 warning 日志），绝不让候选提取影响本轮回答。确认/拒绝
+        由用户在记忆页经 API 收口（未经确认不得注入上下文）。
+        """
+        try:
+            messages = await self._run(
+                repo.list_messages, session_id, user_id,
+                factory=self._factory)
+        except Exception:   # 读历史失败同样降级（候选非关键路径）
+            logger.warning("候选提取：读取会话消息失败 trace=%s",
+                           trace_id, exc_info=True)
+            return []
+        transcript = messages[-self._CANDIDATE_TRANSCRIPT_TURNS:]
+        user_text = "\n".join(f"[{m['role']}] {m['content']}"
+                              for m in transcript)
+        try:
+            raw = await self._llm.complete(
+                CANDIDATE_EXTRACTION_SYSTEM,
+                [{"role": "user", "content": user_text}])
+        except (LLMAuthenticationError, LLMBudgetExceededError):
+            raise               # 认证/预算失败向上暴露（与主链路同口径）
+        except Exception:
+            logger.warning("候选提取：LLM 调用失败 trace=%s",
+                           trace_id, exc_info=True)
+            return []
+        parsed = self._parse_candidates(raw)
+        saved: list[dict] = []
+        for kind, content in parsed:
+            content = content.strip()[:self._CANDIDATE_MAX_CONTENT]
+            if not content:
+                continue
+            # 三道去重：有效记忆已有 / 同内容 pending 已有 / 本轮已存
+            if repo.find_active_memory_by_content(
+                    user_id, kind, content,
+                    factory=self._factory) is not None:
+                continue
+            if repo.find_pending_candidate_by_content(
+                    user_id, kind, content,
+                    factory=self._factory) is not None:
+                continue
+            if any(c["content"] == content and c["kind"] == kind
+                   for c in saved):
+                continue
+            try:
+                cid = await self._run(
+                    repo.add_memory_candidate, user_id, session_id, kind,
+                    content, factory=self._factory)
+            except Exception:
+                logger.warning("候选提取：落库失败 trace=%s",
+                               trace_id, exc_info=True)
+                continue
+            saved.append({"candidate_id": cid, "kind": kind,
+                          "content": content})
+        if saved:
+            logger.info("候选提取：user=%s trace=%s 新增候选 %d 条",
+                        user_id, trace_id, len(saved))
+        return saved
+
+    @staticmethod
+    def _parse_candidates(raw: str) -> list[tuple[str, str]]:
+        """解析 LLM 输出的候选 JSON（数组或 {"candidates": [...]}），
+        逐条校验 kind 白名单与 content 非空；任何解析/形状问题返回
+        已收集的合法项（部分合法即利用，不整批丢弃）。"""
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return []
+        if isinstance(data, dict):
+            data = data.get("candidates", [])
+        if not isinstance(data, list):
+            return []
+        out: list[tuple[str, str]] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("kind", "")).strip()
+            content = str(item.get("content", "")).strip()
+            if kind not in ("profile", "fact", "preference"):
+                continue
+            if content:
+                out.append((kind, content))
+        return out
 
 
 class AgentPort(Protocol):
