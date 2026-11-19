@@ -1,0 +1,178 @@
+{
+  "base": "http://localhost:8080",
+  "user": "smoke-mc-3a041813",
+  "ok": true,
+  "candidate_flow_exercised": true,
+  "chat_prompt": "我左肩有旧伤，做推举类动作会不舒服；我偏好晚上八点以后训练，每周只能练三次。基于这些给我一句建议。",
+  "chat_detail": {
+    "prompt": "我左肩有旧伤，做推举类动作会不舒服；我偏好晚上八点以后训练，每周只能练三次。基于这些给我一句建议。",
+    "status": 200,
+    "token_events": 1,
+    "error_events": [],
+    "finish_reason": "chat",
+    "disclaimer_seen": true,
+    "elapsed_s": 16.63,
+    "first_token_s": 13.52,
+    "tool_calls": [
+      {
+        "name": "check_health_redline",
+        "phase": "start"
+      },
+      {
+        "name": "check_health_redline",
+        "phase": "result"
+      },
+      {
+        "name": "map_goal_to_params",
+        "phase": "start"
+      },
+      {
+        "name": "map_goal_to_params",
+        "phase": "result"
+      },
+      {
+        "name": "calc_daily_energy",
+        "phase": "start"
+      },
+      {
+        "name": "calc_daily_energy",
+        "phase": "result"
+      },
+      {
+        "name": "calc_daily_macros",
+        "phase": "start"
+      },
+      {
+        "name": "calc_daily_macros",
+        "phase": "result"
+      }
+    ],
+    "usage": {
+      "total_tokens": 715,
+      "total_characters": 0,
+      "prompt_tokens": 413,
+      "completion_tokens": 302,
+      "completion_tokens_details": {
+        "reasoning_tokens": 246
+      },
+      "prompt_tokens_details": {
+        "cached_tokens": 128
+      }
+    },
+    "cost_cny": 0.003404
+  },
+  "candidates_observed": [
+    {
+      "candidate_id": 6,
+      "session_id": 31,
+      "kind": "profile",
+      "content": "用户每周只能训练三次。",
+      "confidence": 0.7,
+      "created_at": "2026-11-19T03:16:14.707159"
+    },
+    {
+      "candidate_id": 5,
+      "session_id": 31,
+      "kind": "preference",
+      "content": "用户偏好晚上八点以后训练。",
+      "confidence": 0.7,
+      "created_at": "2026-11-19T03:16:14.700099"
+    },
+    {
+      "candidate_id": 4,
+      "session_id": 31,
+      "kind": "profile",
+      "content": "用户左肩有旧伤，做推举类动作会不舒服。",
+      "confidence": 0.7,
+      "created_at": "2026-11-19T03:16:14.692291"
+    }
+  ],
+  "accepted_entry_id": 8,
+  "steps": [
+    {
+      "step": "healthz",
+      "ok": true,
+      "elapsed_s": 0,
+      "detail": "version=1.0.0-rc policy=1.2"
+    },
+    {
+      "step": "register",
+      "ok": true,
+      "elapsed_s": 0.08,
+      "detail": "200"
+    },
+    {
+      "step": "login",
+      "ok": true,
+      "elapsed_s": 0.05,
+      "detail": "200"
+    },
+    {
+      "step": "profile",
+      "ok": true,
+      "elapsed_s": 0.01,
+      "detail": "200"
+    },
+    {
+      "step": "chat_sse",
+      "ok": true,
+      "elapsed_s": 33.91,
+      "detail": "200 tokens=1 finish=plan ttft=33.9s err=[]"
+    },
+    {
+      "step": "chat_sse_round2",
+      "ok": true,
+      "elapsed_s": 16.63,
+      "detail": "200 tokens=1 finish=chat ttft=13.52s err=[]"
+    },
+    {
+      "step": "candidates_list",
+      "ok": true,
+      "elapsed_s": 0.01,
+      "detail": "200 pending=3 kinds=['profile', 'preference', 'profile']"
+    },
+    {
+      "step": "candidate_accept",
+      "ok": true,
+      "elapsed_s": 0.01,
+      "detail": "201 entry_id=8"
+    },
+    {
+      "step": "candidates_after_accept",
+      "ok": true,
+      "elapsed_s": 0.01,
+      "detail": "200 pending=2"
+    },
+    {
+      "step": "agent_memory_visible",
+      "ok": true,
+      "elapsed_s": 0.01,
+      "detail": "200 agent_sourced=1"
+    },
+    {
+      "step": "double_accept_conflict",
+      "ok": true,
+      "elapsed_s": 0.01,
+      "detail": "409"
+    },
+    {
+      "step": "candidate_decline_5",
+      "ok": true,
+      "elapsed_s": 0.01,
+      "detail": "204"
+    },
+    {
+      "step": "candidate_decline_4",
+      "ok": true,
+      "elapsed_s": 0.01,
+      "detail": "204"
+    },
+    {
+      "step": "candidates_empty_after_decide",
+      "ok": true,
+      "elapsed_s": 0.01,
+      "detail": "200 pending=0"
+    }
+  ],
+  "generated_at": "20261119T031614Z"
+}

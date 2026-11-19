@@ -33,6 +33,7 @@ services:
       # 覆盖 .env 中的开发态配置——staging 按生产同构跑：
       APP_ENV: production          # 生产 fail-closed（缺 key/密钥即启动失败）
       AGENT_LLM_REQUIRED: "1"      # R-LLM-13：显式声明真实 LLM 必需
+      MEMORY_CANDIDATE_EXTRACTION: "1"  # ④ 记忆写入 B：对话后提取记忆候选
       DATABASE_URL: postgresql+psycopg://fitness:${STAGING_PG_PASSWORD}@db:5432/fitness
       CORS_ORIGINS: http://localhost:8080   # 同源反代下仅本站来源
       # 本机网络环境 workaround：WSL 容器 TLS 出站被宿主过滤器重置，
