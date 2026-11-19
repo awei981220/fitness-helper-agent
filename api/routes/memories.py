@@ -8,7 +8,13 @@
   source/confidence 服务端固定（user/1.0，审计语义不接受客户端输入）；
   归属只取会话 user_id（五道防线 §6.1 item 3），写入后共享快照失效
   （R-2B-17 模块级缓存，同 DELETE 语义）；
-- DELETE /memories/{id}：墓碑删除（B2-4，跨用户拒绝在仓储层收口）。
+- DELETE /memories/{id}：墓碑删除（B2-4，跨用户拒绝在仓储层收口）；
+- GET /memories/candidates（④ 记忆写入 B）：待确认候选列表；
+- POST /memories/candidates/{id}/accept：确认写入——查重命中已有
+  条目则关联该 entry_id 置 accepted（幂等友好，不 409），新写入
+  source="agent"/confidence=候选值；成功后共享快照失效；
+- POST /memories/candidates/{id}/decline：拒绝（204）。
+  归属/重复决选收口在仓储层 decide_memory_candidate（行锁）。
 """
 
 from __future__ import annotations
@@ -90,3 +96,41 @@ def delete_memory(entry_id: int,
     # R-2B-17：删除走模块级共享缓存失效，否则 orchestrstrator 实例内的
     # 快照仍含已删记忆（TTL 前用户可感知）。
     MemoryManager().invalidate_user(user.id)
+
+
+# ---------------------------------------------------------------------------
+# ④ 记忆写入 B：候选确认（编排器提取 → 用户确认/拒绝后收口）
+# ---------------------------------------------------------------------------
+
+
+def _candidate_payload(row) -> dict:
+    return {"candidate_id": row.id, "session_id": row.session_id,
+            "kind": row.kind, "content": row.content,
+            "confidence": row.confidence, "created_at": row.created_at}
+
+
+@router.get("/candidates")
+def list_candidates(user=Depends(rls_context),
+                    factory: EngineFactory | None = Depends(get_factory)):
+    return {"items": [_candidate_payload(r) for r in
+                      repo.list_pending_candidates(user.id, factory=factory)]}
+
+
+@router.post("/candidates/{candidate_id}/accept", status_code=201)
+def accept_candidate(candidate_id: int,
+                     user=Depends(rls_context),
+                     factory: EngineFactory | None = Depends(get_factory)):
+    # R-M2-01/R-M2-03：单事务原子收口（行锁→pending 校验→查重/建条目
+    # →置 accepted），并发/已决场景在仓储层响亮失败，绝不残留孤儿条目
+    entry_id = repo.accept_memory_candidate(user.id, candidate_id,
+                                            factory=factory)
+    MemoryManager().invalidate_user(user.id)
+    return {"entry_id": entry_id}
+
+
+@router.post("/candidates/{candidate_id}/decline", status_code=204)
+def decline_candidate(candidate_id: int,
+                      user=Depends(rls_context),
+                      factory: EngineFactory | None = Depends(get_factory)):
+    repo.decide_memory_candidate(user.id, candidate_id, "declined",
+                                 factory=factory)

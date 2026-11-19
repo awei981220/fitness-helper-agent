@@ -39,6 +39,10 @@ class ApiSettings:
     # R-2B-03：找回密码开发通道——仅在显式开启时把重置令牌随响应返回
     # （MVP 无邮件/短信网关）；生产绝不回传，走网关投递
     password_reset_dev_channel: bool = False
+    # ④ 记忆写入 B：对话后由 LLM 提取记忆候选（每轮多一次 LLM 调用）。
+    # 默认关闭——存量测试按轮次精确推入 ScriptedLLM 响应，开关关闭时
+    # 提取链路完全不触发；staging/生产经环境变量显式开启
+    memory_candidate_extraction: bool = False
 
 
 def load_settings() -> ApiSettings:
@@ -73,6 +77,8 @@ def load_settings() -> ApiSettings:
         cookie_secure=env == "production",
         password_reset_dev_channel=_env_flag(
             "PASSWORD_RESET_DEV_CHANNEL"),
+        memory_candidate_extraction=_env_flag(
+            "MEMORY_CANDIDATE_EXTRACTION"),
     )
 
 

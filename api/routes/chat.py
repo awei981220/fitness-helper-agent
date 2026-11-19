@@ -38,8 +38,11 @@ def _get_agent(request: Request) -> FitnessAgent:
     """取 app 级 Agent 实例（create_app 注入；缺省惰性创建）。"""
     agent = getattr(request.app.state, "agent", None)
     if agent is None:
-        agent = FitnessAgent(request.app.state.llm,
-                             factory=request.app.state.factory)
+        agent = FitnessAgent(
+            request.app.state.llm,
+            factory=request.app.state.factory,
+            extract_memory_candidates=(
+                request.app.state.settings.memory_candidate_extraction))
         request.app.state.agent = agent
     return agent
 
