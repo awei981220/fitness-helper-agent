@@ -39,9 +39,9 @@ from storage.errors import (
     ConflictError, DomainError, NotFoundError, PermissionDeniedError,
 )
 from storage.models import (
-    BodyRecord, Checkin, ConversationSession, Exercise, MemoryEntry, Message,
-    PasswordReset, RefreshToken, RevokedToken, SafetyAssessment, User,
-    UserProfile, WorkoutLog, WorkoutPlan, _utcnow,
+    BodyRecord, Checkin, ConversationSession, Exercise, MemoryCandidate,
+    MemoryEntry, Message, PasswordReset, RefreshToken, RevokedToken,
+    SafetyAssessment, User, UserProfile, WorkoutLog, WorkoutPlan, _utcnow,
 )
 
 _UNSET = object()  # B1-1：区分"未传"与"显式传 None"的哨兵
@@ -1009,6 +1009,157 @@ def delete_memory(user_id: int, entry_id: int, deleted_by: str = "user",
 
 
 # ---------------------------------------------------------------------------
+# ④ 记忆写入 B：Agent 提取的记忆候选（pending → accepted|declined）
+# ---------------------------------------------------------------------------
+
+def add_memory_candidate(user_id: int, session_id: int, kind: str,
+                         content: str, confidence: float = 0.7,
+                         factory: EngineFactory | None = None) -> int:
+    """落库一条待确认记忆候选。kind 白名单由模型 CheckConstraint 收口。"""
+    with session_scope(factory=factory) as s:
+        row = MemoryCandidate(user_id=user_id, session_id=session_id,
+                              kind=kind, content=content,
+                              confidence=confidence)
+        s.add(row)
+        s.flush()
+        return row.id
+
+
+def find_pending_candidate_by_content(user_id: int, kind: str, content: str,
+                                      factory: EngineFactory | None = None
+                                      ) -> int | None:
+    """同用户同 kind 同内容的 pending 候选去重（编排层提取防重）。"""
+    with session_scope(factory=factory) as s:
+        return s.execute(
+            select(MemoryCandidate.id)
+            .where(MemoryCandidate.user_id == user_id,
+                   MemoryCandidate.kind == kind,
+                   MemoryCandidate.content == content,
+                   MemoryCandidate.status == "pending")
+            .order_by(MemoryCandidate.id.desc())).scalars().first()
+
+
+def list_pending_candidates(user_id: int,
+                            factory: EngineFactory | None = None
+                            ) -> list[MemoryCandidate]:
+    """待确认候选列表（记忆页确认组件数据源），主键倒序。"""
+    with session_scope(factory=factory) as s:
+        return s.execute(
+            select(MemoryCandidate)
+            .where(MemoryCandidate.user_id == user_id,
+                   MemoryCandidate.status == "pending")
+            .order_by(MemoryCandidate.id.desc())).scalars().all()
+
+
+def accept_memory_candidate(user_id: int, candidate_id: int,
+                            factory: EngineFactory | None = None) -> int:
+    """④ 评审 R-M2-01/R-M2-03：单事务原子 accept——行锁取候选 →
+    pending 校验 → active 查重/建条目 → 置 accepted 回填 entry_id。
+    返回 entry_id。
+
+    并发双 accept 由行锁串行：先到者全成，后到者在 pending 校验处
+    响亮 409——绝不产生重复条目；已 declined/accepted 的候选也在
+    校验处直接拒绝，不会先建记忆再 409（无孤儿条目）。
+
+    引擎限制（R-M2-11）：with_for_update 在 SQLite 被忽略（单写者
+    库 + 单 uvicorn worker 下无实际并发窗口）；生产 PG 行锁生效。
+    R-M2-15：直接构造 MemoryEntry 而非走 add_memory_entry——字段
+    全部来自已落库且受 CheckConstraint 约束的候选行（kind 白名单/
+    非空 content），与集中校验等价；后续若给 add_memory_entry 增
+    校验，需同步此处。
+    """
+    with session_scope(factory=factory) as s:
+        row = s.execute(
+            select(MemoryCandidate)
+            .where(MemoryCandidate.id == candidate_id,
+                   MemoryCandidate.user_id == user_id)
+            .with_for_update()).scalar_one_or_none()
+        if row is None:
+            raise NotFoundError("记忆候选不存在")
+        if row.status != "pending":
+            verb = "确认" if row.status == "accepted" else "拒绝"
+            raise ConflictError(f"该候选已被{verb}，请勿重复操作")
+        # 查重命中已有有效条目 → 关联该 entry_id（幂等友好，不 409），
+        # 与① POST /memories 的 409 口径不同：候选确认是补链而非双写
+        entry_id = s.execute(
+            select(MemoryEntry.id)
+            .where(MemoryEntry.user_id == user_id,
+                   MemoryEntry.kind == row.kind,
+                   MemoryEntry.content == row.content,
+                   MemoryEntry.superseded_by.is_(None),
+                   MemoryEntry.deleted_at.is_(None))
+            .order_by(MemoryEntry.id.desc())).scalars().first()
+        if entry_id is None:
+            entry = MemoryEntry(user_id=user_id, kind=row.kind,
+                                content=row.content, source="agent",
+                                confidence=row.confidence)
+            s.add(entry)
+            s.flush()
+            entry_id = entry.id
+        row.status = "accepted"
+        row.entry_id = entry_id
+        row.decided_at = _utcnow()
+        row.decided_by = "user"
+        s.flush()
+        return entry_id
+
+
+def list_memory_candidates(user_id: int, include_all_status: bool = False,
+                           factory: EngineFactory | None = None
+                           ) -> list[dict]:
+    """候选列表（R-M2-02 导出口径）：默认 pending；include_all_status
+    含已决审计痕（declined 内容同为个人数据，数据可携带权覆盖）。"""
+    with session_scope(factory=factory) as s:
+        q = select(MemoryCandidate).where(
+            MemoryCandidate.user_id == user_id)
+        if not include_all_status:
+            q = q.where(MemoryCandidate.status == "pending")
+        q = q.order_by(MemoryCandidate.id)
+        return [{"candidate_id": r.id, "session_id": r.session_id,
+                 "kind": r.kind, "content": r.content,
+                 "confidence": r.confidence, "status": r.status,
+                 "entry_id": r.entry_id, "created_at": r.created_at,
+                 "decided_at": r.decided_at, "decided_by": r.decided_by}
+                for r in s.execute(q).scalars()]
+
+
+def decide_memory_candidate(user_id: int, candidate_id: int,
+                            decision: str, entry_id: int | None = None,
+                            decided_by: str = "user",
+                            factory: EngineFactory | None = None
+                            ) -> MemoryCandidate:
+    """候选状态机收口：pending → accepted（回填 entry_id）| declined。
+
+    - 不存在或属于他人 → NotFoundError（防枚举统一文案）；
+    - 已决（非 pending）→ ConflictError（响亮失败，不假幂等绿灯，
+      与 delete_memory 同口径）；并发双决由行锁（with_for_update）
+      串行，后到者拿到已决行响亮失败。
+    """
+    if decision not in ("accepted", "declined"):
+        raise DomainError(f"decision 必须是 accepted/declined：{decision!r}")
+    if decided_by not in ("user", "agent", "system"):
+        raise DomainError(
+            f"decided_by 必须是 user/agent/system：{decided_by!r}")
+    with session_scope(factory=factory) as s:
+        row = s.execute(
+            select(MemoryCandidate)
+            .where(MemoryCandidate.id == candidate_id,
+                   MemoryCandidate.user_id == user_id)
+            .with_for_update()).scalar_one_or_none()
+        if row is None:
+            raise NotFoundError("记忆候选不存在")
+        if row.status != "pending":
+            verb = "确认" if row.status == "accepted" else "拒绝"
+            raise ConflictError(f"该候选已被{verb}，请勿重复操作")
+        row.status = decision
+        row.entry_id = entry_id if decision == "accepted" else None
+        row.decided_at = _utcnow()
+        row.decided_by = decided_by
+        s.flush()
+        return row
+
+
+# ---------------------------------------------------------------------------
 # 2B/B2-6 + 上线门禁 G-24/G-29：会话摘要（token 预算归档 + 保留策略归档共用）
 # ---------------------------------------------------------------------------
 
@@ -1271,6 +1422,9 @@ def export_user_data(user_id: int,
             for s in sessions],
         "memories": list_memory_entries(user_id, include_superseded=True,
                                         include_deleted=True, factory=factory),
+        # R-M2-02：候选同属个人数据（含 declined 审计内容），数据可携带权覆盖
+        "memory_candidates": list_memory_candidates(
+            user_id, include_all_status=True, factory=factory),
         "safety_assessments": _list_safety_assessments(user_id, factory),
     }
 
@@ -1637,3 +1791,30 @@ def archive_stale_sessions(now: datetime | None = None,
                        "archived": done})
     return {"archived_sessions": archived,
             "deleted_messages": deleted_messages, "sessions": detail}
+
+
+def purge_decided_memory_candidates(now: datetime | None = None,
+                                    factory: EngineFactory | None = None
+                                    ) -> int:
+    """④ 评审 R-M2-08：已决记忆候选到期物理清除——与消息 180 天保留
+    同口径；pending 候选永不清理（等用户决选，或随账号删除 FK 级联）。
+
+    候选内容含健康信息，已决（accepted/declined）即完成其审计使命，
+    超期删除与 §5.2 保留策略一致；accepted 候选的正式记忆条目不受
+    影响（memory_entries 走墓碑/作废语义，不物理删除）。
+    返回清除条数。
+    """
+    from maintenance.runner import _assert_maintenance_role
+    now = now or _utcnow()
+    cutoff = now - timedelta(days=MESSAGE_RETENTION_DAYS)
+    with session_scope(factory=factory) as s:
+        _assert_maintenance_role(s)
+    with session_scope(factory=factory) as s:
+        rows = s.execute(
+            select(MemoryCandidate).where(
+                MemoryCandidate.status.in_(("accepted", "declined")),
+                MemoryCandidate.decided_at < cutoff)).scalars().all()
+        n = len(rows)
+        for r in rows:
+            s.delete(r)
+        return n

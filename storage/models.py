@@ -262,6 +262,46 @@ class MemoryEntry(Base):
     deleted_by: Mapped[str | None] = mapped_column(String(16))  # user/agent/system
 
 
+class MemoryCandidate(Base):
+    """④ 记忆写入 B：Agent 从对话提取的记忆候选（待用户确认）。
+
+    与 memory_entries 分离的原因：候选不是记忆——未经用户确认不得
+    注入上下文/召回；确认后经 accept 端点以 source='agent' 写入
+    memory_entries 并回填 entry_id，拒绝/超时留痕可审计。status 状态机
+    pending → accepted|declined（一次性，decide 端点校验当前状态）。
+    """
+    __tablename__ = "memory_candidates"
+    __table_args__ = (
+        Index("ix_memcand_user_status", "user_id", "status"),
+        # R-M2-07：pending 部分唯一索引（与迁移 d4e6f8a0b2c3 一致）
+        Index("uq_memcand_pending_content", "user_id", "kind", "content",
+              unique=True, sqlite_where=text("status = 'pending'"),
+              postgresql_where=text("status = 'pending'")),
+        CheckConstraint("kind IN ('profile', 'fact', 'preference')",
+                        name="ck_memcand_kind"),
+        CheckConstraint("status IN ('pending', 'accepted', 'declined')",
+                        name="ck_memcand_status"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    session_id: Mapped[int] = mapped_column(
+        ForeignKey("conversation_sessions.id", ondelete="CASCADE"),
+        nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    confidence: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.7)   # Agent 提取，低于用户显式保存
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="pending")
+    entry_id: Mapped[int | None] = mapped_column(
+        ForeignKey("memory_entries.id"))      # accepted 时回填
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime)
+    decided_by: Mapped[str | None] = mapped_column(String(16))  # user
+
+
 class SafetyAssessment(Base):
     """健康红线评估记录（2B/B2-3）：评估落库，生成计划前硬查询。
 
