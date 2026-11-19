@@ -386,6 +386,24 @@ class TestTokenLifecycle(Test2BBase):
         with self.assertRaises(DomainError):
             repo.rotate_refresh_token("nope", "h4", exp)
 
+    def test_create_refresh_token_truncates_long_user_agent(self):
+        """长尾 UA（无头浏览器 129+ 字符）入库前截断至列宽 128，
+        不再触发 StringDataRightTruncation 使登录 500（⑤ 批走查实证）。"""
+        uid = self.make_user()
+        exp = repo._utcnow() + timedelta(days=30)
+        long_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " \
+            "AppleWebKit/537.36 (KHTML, like Gecko) " \
+            "HeadlessChrome/157.0.0.0 Safari/537.36 Edg/157.0.0.0 EXTRA"
+        self.assertGreater(len(long_ua), 128)
+        repo.create_refresh_token(uid, "h-long", exp, user_agent=long_ua)
+        with repo.session_scope() as s:
+            from storage.models import RefreshToken
+            from sqlalchemy import select
+            row = s.execute(select(RefreshToken).where(
+                RefreshToken.token_hash == "h-long")).scalars().one()
+            self.assertEqual(len(row.user_agent), 128)
+            self.assertEqual(row.user_agent, long_ua[:128])
+
     def test_revoke_all_user_tokens(self):
         uid = self.make_user()
         exp = repo._utcnow() + timedelta(days=30)

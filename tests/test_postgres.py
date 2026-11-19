@@ -1503,6 +1503,28 @@ class TestPgMemoryDedup(PostgresTestBase):
             uid, "fact", "临时笔记", factory=self.factory))
 
 
+class TestPgLongUserAgent(PostgresTestBase):
+    """user_agent 截断修复（⑤ 批走查实证，R-UA-01）：PG 端 varchar(128)
+    是真实长度约束（SQLite 不强制，锁不住该回归）——长尾 UA 建 refresh
+    token 不得抛 StringDataRightTruncation，落库恰为 128 字符前缀。"""
+
+    def test_long_user_agent_truncated_on_pg(self):
+        uid = self.make_user("alice")
+        exp = repo._utcnow() + timedelta(days=30)
+        long_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " \
+            "AppleWebKit/537.36 (KHTML, like Gecko) " \
+            "HeadlessChrome/157.0.0.0 Safari/537.36 Edg/157.0.0.0 EXTRA"
+        self.assertGreater(len(long_ua), 128)
+        # 修复前此处抛 psycopg.errors.StringDataRightTruncation（登录 500）
+        token_id = repo.create_refresh_token(
+            uid, "h-long-ua", exp, user_agent=long_ua, factory=self.factory)
+        from sqlalchemy import text
+        with self.factory.engine.connect() as conn:
+            stored_len, stored_tail = conn.execute(text(
+                "SELECT length(user_agent), right(user_agent, 12) "
+                "FROM refresh_tokens WHERE id = :i"), {"i": token_id}).one()
+        self.assertEqual(stored_len, 128)
+        self.assertEqual(stored_tail, long_ua[:128][-12:])
 
 
 if __name__ == "__main__":

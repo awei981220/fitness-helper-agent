@@ -160,6 +160,18 @@ class TestAuthLifecycle(ApiTestBase):
         self.assertIn("HttpOnly", set_cookie)          # refresh Cookie 不可读
         self.assertIn("refresh_token=", set_cookie)
 
+    def test_login_with_long_user_agent_succeeds(self):
+        """长尾 UA（无头浏览器 129+ 字符）登录不再 500——
+        user_agent 入库前按列宽 128 截断（2026-11-19 staging 走查实证）。"""
+        self.register("alice")
+        r = self.client.post("/api/v1/auth/login",
+                             json={"username": "alice",
+                                   "password": "password-123"},
+                             headers={"user-agent": "X" * 200})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIn("access_token", r.json())
+        self.assertIn("refresh_token=", r.headers.get("set-cookie", ""))
+
     def test_register_duplicate_conflict(self):
         self.register("alice")
         r = self.client.post(
