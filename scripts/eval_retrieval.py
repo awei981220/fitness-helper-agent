@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from datetime import date
@@ -122,10 +123,11 @@ def evaluate(
     }
 
 
-def render_report(result: dict, *, mode: str) -> str:
+def render_report(result: dict, *, mode: str, queries_hash: str = "") -> str:
     lines = [
         f"# 检索评测：{mode}（{date.today().isoformat()}）",
         "",
+        f"- **评测集**：`tests/fixtures/knowledge_queries.json`，sha256 `{queries_hash}`",
         "- **指标口径**：recall@k 按**条目去重**（同一 entry 多块只占一名，"
         "期望条目任一命中即算命中）；负样本 = top-k 无任何条目。",
         f"- **准入阈值**：评估用 `min_bm25={result['min_bm25']:.1f}`"
@@ -166,7 +168,9 @@ def main(argv: list[str] | None = None) -> int:
     dirs = args.knowledge_dir or [str(ROOT / "knowledge")]
     result = evaluate(dirs, load_queries(args.queries), k=args.k,
                       min_bm25=args.min_bm25)
-    report = render_report(result, mode=args.mode)
+    queries_hash = hashlib.sha256(
+        Path(args.queries).read_bytes()).hexdigest()
+    report = render_report(result, mode=args.mode, queries_hash=queries_hash)
     out = Path(args.out) if args.out else (
         DEFAULT_OUT_DIR / f"{date.today().isoformat()}-{args.mode}.md")
     out.parent.mkdir(parents=True, exist_ok=True)
