@@ -18,6 +18,7 @@
     python -m unittest tests.test_api -v
 """
 
+import json
 import os
 import sys
 import tempfile
@@ -302,16 +303,16 @@ class TestSoftDeleteAndConsent(ApiTestBase):
         tokens = self.register("alice")
         headers = {"Authorization": f"Bearer {tokens['access_token']}"}
         # R-2B-25：同意版本走 JSON body（不进 URL）；R-2C-06：只接受
-        # 当前政策版本（api.privacy.PRIVACY_POLICY_VERSION = "1.2"）
+        # 当前政策版本（api.privacy.PRIVACY_POLICY_VERSION = "1.3"）
         stale = self.client.post("/api/v1/account/consent", headers=headers,
-                                 json={"version": "v1.3"})
+                                 json={"version": "1.2"})
         self.assertEqual(stale.status_code, 422, stale.text)
         r = self.client.post("/api/v1/account/consent", headers=headers,
-                             json={"version": "1.2"})
+                             json={"version": "1.3"})
         self.assertEqual(r.status_code, 204, r.text)
         account = self.client.get("/api/v1/account", headers=headers)
-        self.assertEqual(account.json()["consent_version"], "1.2")
-        self.assertEqual(account.json()["privacy_policy_version"], "1.2")
+        self.assertEqual(account.json()["consent_version"], "1.3")
+        self.assertEqual(account.json()["privacy_policy_version"], "1.3")
         self.assertTrue(account.json()["consent_up_to_date"])
 
 
@@ -555,6 +556,47 @@ class TestChatHistoryMessages(ApiTestBase):
         self.assertEqual(len(r2.json()["items"]), 5)
 
 
+class TestChatKnowledgeCitations(ApiTestBase):
+    """R-⑥4-08：SSE done.citations 路由层断言（知识命中 + [K1] 引用）。"""
+
+    def test_sse_done_citations(self):
+        from rag.models import Chunk, ScoredChunk
+
+        tokens = self.register("alice")
+        headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+        uid = self._uid("alice")
+        repo.save_profile(uid, _valid_profile_dict())
+        repo.create_plan(uid, _valid_plan())
+        chunk = Chunk(
+            chunk_id="squat#动作要领", entry_id="squat", modality="text",
+            title="深蹲", heading_path="深蹲 › 动作要领",
+            text="膝盖方向与脚尖一致。", embed_text="深蹲 动作要领",
+            locator={"heading": "动作要领"}, tags=(), source="k.md",
+            content_hash="0" * 64, meta={})
+
+        class _Retriever:
+            def search(self, query, *, k=4, filters=None):
+                return [ScoredChunk(chunk, 0.9, {"mode": "bm25"})]
+
+            def chunks_for(self, filters):
+                return []
+
+        llm = ScriptedLLM([
+            "深蹲时膝盖对准脚尖 [K1]。本工具的所有内容均为一般健身信息，"
+            "非医疗建议，请根据自身情况调整并咨询专业人士。"])
+        client = TestClient(create_app(settings=_settings(), llm=llm,
+                                       retriever=_Retriever()))
+        with client.stream("POST", "/api/v1/chat", headers=headers,
+                           json={"text": "深蹲膝盖怎么放"}) as response:
+            body = response.read().decode()
+        events = [json.loads(line[6:]) for line in body.splitlines()
+                  if line.startswith("data: {")]
+        done = [event for event in events if event.get("type") == "done"]
+        self.assertTrue(done, body[:500])
+        self.assertEqual(done[-1]["citations"][0]["key"], "K1")
+        self.assertTrue(done[-1]["citations"][0]["cited"])
+
+
 class TestMemoryCreate(ApiTestBase):
     """① 记忆写入 A：POST /memories 契约——kind 白名单、长度上限、
     全空白拒绝、同内容查重 409（按用户+kind 作用域）、幂等键重放、
@@ -591,6 +633,31 @@ class TestMemoryCreate(ApiTestBase):
                              json={"kind": "note", "content": "合法内容"})
         self.assertEqual(r.status_code, 400, r.text)
         self.assertEqual(r.json()["error"]["code"], "invalid_request")
+
+    def test_supersede_201_409_and_cross_user_404(self):
+        headers = self.auth("alice")
+        entry_id = self._create(headers).json()["entry_id"]
+        r = self.client.post(
+            f"/api/v1/memories/{entry_id}/supersede", headers=headers,
+            json={"content": "改成晚上训练"})
+        self.assertEqual(r.status_code, 201, r.text)
+        new_id = r.json()["entry_id"]
+        self.assertNotEqual(new_id, entry_id)
+        items = self.client.get("/api/v1/memories", headers=headers).json()
+        ids = {item["id"] for item in items["items"]}
+        self.assertIn(new_id, ids)
+        self.assertNotIn(entry_id, ids)          # 旧条目作废后默认不可见
+        # 同一旧条目重复作废 → 409
+        again = self.client.post(
+            f"/api/v1/memories/{entry_id}/supersede", headers=headers,
+            json={"content": "再次修改"})
+        self.assertEqual(again.status_code, 409, again.text)
+        # 他人条目 → 404（同文案防枚举）
+        bob = self.auth("bob")
+        other = self.client.post(
+            f"/api/v1/memories/{new_id}/supersede", headers=bob,
+            json={"content": "越权修改"})
+        self.assertEqual(other.status_code, 404, other.text)
 
     def test_content_bounds_and_blank_rejected(self):
         headers = self.auth("alice")

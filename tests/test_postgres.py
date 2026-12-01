@@ -113,6 +113,9 @@ def _mp_upsert(args):
 def _mp_supersede(args):
     """worker：并发作废同一记忆条目。返回 (pid, None 或 "异常类型: 信息")。"""
     i, uid, old_id = args
+    # R-1A-25：先让全部 worker 起来再抢锁——否则任务可能在 Windows
+    # spawn 期间被单进程串行执行，pids 断言偶发不足 2。
+    time.sleep(0.5)
     try:
         repo.supersede_memory(uid, old_id, f"mp-v2-{i}",
                               factory=_worker_factory)
@@ -1055,6 +1058,43 @@ class TestPgRLS(PostgresTestBase):
             c.close()
 
 
+    def test_memory_embeddings_rls_and_blob(self):
+        """⑥-4：memory_embeddings 启用 FORCE RLS；BLOB 向量往返一致。"""
+        self._upgrade_and_grant()
+        with psycopg.connect(PSYCOPG_URL, autocommit=True) as c:
+            c.execute("GRANT SELECT ON memory_entries, memory_embeddings"
+                      f" TO {self.ROLE}")
+            forced = c.execute(
+                "SELECT relforcerowsecurity FROM pg_class"
+                " WHERE relname = 'memory_embeddings'").fetchone()[0]
+        self.assertTrue(forced, "memory_embeddings 必须 FORCE RLS")
+        uid1 = self.make_user("emb-a")
+        uid2 = self.make_user("emb-b")
+        e1 = repo.add_memory_entry(uid1, "fact", "左膝旧伤", factory=self.factory)
+        e2 = repo.add_memory_entry(uid2, "fact", "右肩旧伤", factory=self.factory)
+        from memory.embeddings import encode_vector
+        blob = encode_vector([0.1, 0.2])
+        repo.save_memory_embedding(e1, "test-emb", 2, blob,
+                                   factory=self.factory)
+        repo.save_memory_embedding(e2, "test-emb", 2, blob,
+                                   factory=self.factory)
+        c1 = self._rls_connect(uid1)
+        try:
+            rows = c1.execute(
+                "SELECT entry_id, vector FROM memory_embeddings").fetchall()
+            self.assertEqual([(row[0], bytes(row[1])) for row in rows],
+                             [(e1, blob)])
+        finally:
+            c1.close()
+        c2 = self._rls_connect(uid2)
+        try:
+            rows = c2.execute(
+                "SELECT entry_id FROM memory_embeddings").fetchall()
+            self.assertEqual([row[0] for row in rows], [e2])
+        finally:
+            c2.close()
+
+
 class TestPg2AMigration(PostgresTestBase):
     """2A/R-2A-07：PG 侧脏旧库（1B 形状）升级的数据回填验证。
 
@@ -1469,7 +1509,10 @@ class TestPgMaintenance(TestPgRLS):
             holder.close()
         rerun = run_maintenance(now=self.NOW, factory=self.factory)
         self.assertEqual(rerun.exit_code, 0)
-        self.assertEqual(rerun.tasks[-1].rows, 1)
+        # TASKS 末尾在 R-M2-08 后是 purge_decided_memory_candidates；
+        # 归档结果按任务名取，不能依赖“最后一项”位置。
+        by_name = {t.name: t for t in rerun.tasks}
+        self.assertEqual(by_name["archive_stale_sessions"].rows, 1)
         self.assertEqual(repo.list_messages(sid, uid, factory=self.factory),
                          [])
 

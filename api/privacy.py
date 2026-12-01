@@ -18,11 +18,15 @@
   改进；供应商未提供零留存承诺，内容保留期限以供应商政策为准；
   不含口令（Argon2id 散列不出域）、令牌与密钥。该条款生效须用户
   重新同意（v1.1 → v1.2 触发 consent_up_to_date=false）。
+- v1.3（⑥-4 记忆向量化）：新增嵌入处理条款——记忆内容与知识条目
+  会经同一第三方嵌入服务（当前 MiniMax embo-01）向量化，仅用于检索
+  排序；未同意用户不触发记忆嵌入（只走 BM25）。存量用户
+  consent_up_to_date=false，重新同意前 /chat 403。
 """
 
 from storage import repository as repo
 
-PRIVACY_POLICY_VERSION = "1.2"
+PRIVACY_POLICY_VERSION = "1.3"
 
 # 保留策略告知条款（隐私政策 v1.1 增量条款全文；前端联调批展示用）
 MESSAGE_RETENTION_CLAUSE = (
@@ -44,6 +48,13 @@ AI_DATA_FLOW_CLAUSE = (
     "为准）。你的口令、登录令牌与密钥不会传输。不同意该条款将无法"
     "使用对话功能；撤回同意仅能经删除账号实现（可先导出数据），"
     "已向供应商传输的历史数据无法撤回。")
+
+# ⑥-4 嵌入处理条款（隐私政策 v1.3 增量条款全文；前端注册/权利页展示）
+EMBEDDING_CLAUSE = (
+    "为支持检索，记忆内容会被向量化（嵌入）处理，知识条目同样经该"
+    "服务向量化；该处理与生成回答使用同一第三方服务（当前为 MiniMax "
+    "开放平台 embo-01 模型），向量仅用于检索排序，不改变上述处理与"
+    "保留条款。未同意本条款的用户不触发记忆向量化（仅使用词面检索）。")
 
 # 与 repository 的保留期常量同源（单一事实源在 storage 层）
 MESSAGE_RETENTION_DAYS = repo.MESSAGE_RETENTION_DAYS

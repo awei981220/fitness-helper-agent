@@ -707,7 +707,7 @@ class TestMaintenanceCli(MaintenanceTestBase):
 
 class TestPrivacyPolicyVisible(MaintenanceTestBase):
     def test_policy_version_bumped_and_clause_covers_retention(self):
-        self.assertEqual(PRIVACY_POLICY_VERSION, "1.2")
+        self.assertEqual(PRIVACY_POLICY_VERSION, "1.3")
         self.assertEqual(MESSAGE_RETENTION_DAYS,
                          repo.MESSAGE_RETENTION_DAYS)
         self.assertIn("180 天", MESSAGE_RETENTION_CLAUSE)
@@ -748,7 +748,7 @@ class TestPrivacyPolicyVisible(MaintenanceTestBase):
         self.assertEqual(r.status_code, 200, r.text)
         headers = {"Authorization": f"Bearer {r.json()['access_token']}"}
         r = client.get("/api/v1/account", headers=headers)
-        self.assertEqual(r.json()["privacy_policy_version"], "1.2")
+        self.assertEqual(r.json()["privacy_policy_version"], "1.3")
         # R-35-01：注册即同意当前版本；存量旧版本用户用 repo 直改模拟
         # （注册路由已拒绝旧版本，API 路径无法再产出失覆盖用户）
         self.assertTrue(r.json()["consent_up_to_date"])
@@ -759,8 +759,9 @@ class TestPrivacyPolicyVisible(MaintenanceTestBase):
         clauses = r.json()["privacy_clauses"]
         self.assertIn("180 天", clauses["message_retention"])
         self.assertIn("MiniMax", clauses["ai_data_flow"])
+        self.assertIn("向量化", clauses["embedding"])
         # 记录当前版本同意 → up_to_date 翻转
-        r = client.post("/api/v1/account/consent", json={"version": "1.2"},
+        r = client.post("/api/v1/account/consent", json={"version": "1.3"},
                         headers=headers)
         self.assertEqual(r.status_code, 204, r.text)
         r = client.get("/api/v1/account", headers=headers)

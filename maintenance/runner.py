@@ -16,6 +16,7 @@ from sqlalchemy import func, select
 
 from storage import repository as repo
 from storage.engine import EngineFactory, session_scope
+from maintenance.embeddings import backfill_memory_embeddings
 
 # 任务清单（顺序即执行顺序）：账号硬删 → 三类令牌清扫 → 会话归档。
 # 全部为系统级按时间扫描函数（隔离审计白名单登记，无 user_id）；
@@ -208,7 +209,8 @@ def _run_one(name: str, fn, now: datetime | None,
 
 def run_maintenance(now: datetime | None = None,
                     factory: EngineFactory | None = None,
-                    url: str | None = None) -> MaintenanceReport:
+                    url: str | None = None,
+                    embedder=None) -> MaintenanceReport:
     """执行全部维护任务（Z4 调度挂接点；每项独立事务、失败互不影响）。
 
     - PG：每项任务独立事务 + pg_try_advisory_xact_lock 事务级互斥；
@@ -244,6 +246,19 @@ def run_maintenance(now: datetime | None = None,
             except Exception as exc:  # 失败一项不影响其余（G-06）
                 results.append(TaskResult(name=name, status="error",
                                           error=str(exc)))
+        # ⑥-4：仅配置嵌入器时追加向量回填任务（未配置时保持既有 6 任务
+        # 契约，避免无嵌入部署的维护退出码被"未配置"污染）。
+        if embedder is not None:
+            try:
+                results.append(_run_one(
+                    "backfill_memory_embeddings",
+                    lambda **kwargs: backfill_memory_embeddings(
+                        embedder=embedder, **kwargs),
+                    now, f))
+            except Exception as exc:  # noqa: BLE001
+                results.append(TaskResult(
+                    name="backfill_memory_embeddings", status="error",
+                    error=str(exc)))
 
     if f.engine.dialect.name == "postgresql":
         # G-26/R-3A-02：PG 整轮持全局会话锁（与备份/清理互斥，同一把

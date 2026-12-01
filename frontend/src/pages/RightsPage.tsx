@@ -99,6 +99,10 @@ export default function RightsPage() {
               <strong>外部 AI 处理（v1.2 起）：</strong>
               {user.privacy_clauses.ai_data_flow}
             </p>
+            <p style={{ marginBottom: 4 }}>
+              <strong>记忆向量化（v1.3 起）：</strong>
+              {user.privacy_clauses.embedding}
+            </p>
           </div>
         )}
         <button className="btn" onClick={giveConsent}>同意当前版本</button>

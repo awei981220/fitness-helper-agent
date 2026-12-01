@@ -43,6 +43,19 @@ class ApiSettings:
     # 默认关闭——存量测试按轮次精确推入 ScriptedLLM 响应，开关关闭时
     # 提取链路完全不触发；staging/生产经环境变量显式开启
     memory_candidate_extraction: bool = False
+    # ⑥-4：嵌入配置（key 不入 settings，create_app 从环境读取）。
+    # 向量路默认关闭（EMBEDDING_ENABLED=0 = 纯 BM25）；显式开启才构造
+    # 嵌入器。EMBEDDING_REQUIRED=1 时缺配置/未开启启动即失败（生产
+    # fail-closed），避免"以为开了向量路实际静默降级"。
+    embedding_enabled: bool = False
+    embedding_required: bool = False
+    embedding_base_url: str | None = None
+    embedding_model: str = "embo-01"
+    embedding_dim: int = 1536
+    embedding_timeout_seconds: float = 3.0
+    embedding_group_id: str | None = None
+    # ⑥-4：外置知识目录（版权书籍/内部资料，逗号分隔）
+    knowledge_extra_dirs: tuple[str, ...] = ()
 
 
 def load_settings() -> ApiSettings:
@@ -71,6 +84,9 @@ def load_settings() -> ApiSettings:
             raise RuntimeError(f"启动失败，JWT 密钥配置非法：{e}") from e
     origins = tuple(o.strip() for o in os.getenv(
         "CORS_ORIGINS", "http://localhost:5173").split(",") if o.strip())
+    extra_dirs = tuple(
+        item.strip() for item in os.getenv(
+            "KNOWLEDGE_EXTRA_DIRS", "").split(",") if item.strip())
     return ApiSettings(
         secrets=store,
         cors_origins=origins or ("http://localhost:5173",),
@@ -79,6 +95,19 @@ def load_settings() -> ApiSettings:
             "PASSWORD_RESET_DEV_CHANNEL"),
         memory_candidate_extraction=_env_flag(
             "MEMORY_CANDIDATE_EXTRACTION"),
+        embedding_enabled=_env_flag("EMBEDDING_ENABLED"),
+        embedding_required=_env_flag("EMBEDDING_REQUIRED"),
+        embedding_base_url=(
+            os.getenv("EMBEDDING_BASE_URL")
+            or os.getenv("AGENT_BASE_URL") or "").strip() or None,
+        embedding_model=os.getenv("EMBEDDING_MODEL", "embo-01").strip()
+        or "embo-01",
+        embedding_dim=int(os.getenv("EMBEDDING_DIM", "1536")),
+        embedding_timeout_seconds=float(
+            os.getenv("EMBEDDING_TIMEOUT_SECONDS", "3")),
+        embedding_group_id=(
+            os.getenv("EMBEDDING_GROUP_ID") or "").strip() or None,
+        knowledge_extra_dirs=extra_dirs,
     )
 
 

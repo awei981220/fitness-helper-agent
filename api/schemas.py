@@ -123,3 +123,9 @@ class MemoryCreateRequest(BaseModel):
     kind: Literal["profile", "fact", "preference"]
     content: str = Field(min_length=1, max_length=MEMORY_CONTENT_MAX)
     idempotency_key: str | None = Field(default=None, max_length=64)
+
+
+class MemorySupersedeRequest(BaseModel):
+    """⑥-4 纠错入口：用新内容作废旧记忆（旧条目留痕，不物理删除）。"""
+
+    content: str = Field(min_length=1, max_length=MEMORY_CONTENT_MAX)

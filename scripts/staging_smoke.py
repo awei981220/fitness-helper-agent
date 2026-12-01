@@ -128,7 +128,7 @@ def main() -> int:
                   verify=False if BASE.startswith("https") else True)
     healthz = r.json()
     record("healthz", r.status_code == 200
-           and healthz.get("privacy_policy_version") == "1.2",
+           and healthz.get("privacy_policy_version") == "1.3",
            time.perf_counter() - t0,
            f"version={healthz.get('version')} "
            f"policy={healthz.get('privacy_policy_version')}")

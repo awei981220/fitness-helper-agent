@@ -150,7 +150,7 @@ class E2ETestBase(unittest.TestCase):
     # -- 旅程级辅助 -----------------------------------------------------
 
     def register(self, username: str, password: str = "password-123",
-                 consent_version: str = "1.2") -> dict:
+                 consent_version: str = "1.3") -> dict:
         r = self.client.post("/api/v1/auth/register",
                              json={"username": username,
                                    "password": password,
@@ -388,14 +388,14 @@ class TestE2EDataRights(E2ETestBase):
 
     def test_consent_reconfirm_soft_delete_restore(self):
         client = self.make_client(llm=ScriptedLLM())
-        self.register("alice", consent_version="1.2")
+        self.register("alice", consent_version="1.3")
         headers = self.auth_headers("alice")
 
-        # 政策升版（PRIVACY_POLICY_VERSION=1.2）→ 存量 1.1 用户失覆盖：
+        # 政策升版（PRIVACY_POLICY_VERSION=1.3）→ 存量 1.1 用户失覆盖：
         # 注册路由已拒绝旧版本，用 repo 直改模拟存量用户
         repo.record_consent(repo.get_user_by_username("alice").id, "1.1")
         r = client.post("/api/v1/account/consent", headers=headers,
-                        json={"version": "1.2"})
+                        json={"version": "1.3"})
         self.assertEqual(r.status_code, 204, r.text)
 
         # 软删 → 即刻无法登录/访问
@@ -424,7 +424,7 @@ class TestE2EDataRights(E2ETestBase):
         当前政策版本。存量失覆盖用户登录可用（读类端点不阻断），
         POST /chat 一律 403；重新同意后恢复。"""
         client = self.make_client(llm=ScriptedLLM())
-        self.register("alice")          # 注册即同意当前版本（1.2）
+        self.register("alice")          # 注册即同意当前版本（1.3）
         headers = self.auth_headers("alice")
         # 模拟政策升版后的存量用户：直改库把同意降回 1.1
         repo.record_consent(repo.get_user_by_username("alice").id, "1.1")
@@ -436,7 +436,7 @@ class TestE2EDataRights(E2ETestBase):
 
         # 重新同意当前版本 → 对话放行（会话经 SSE 建链，此处只验门）
         r = client.post("/api/v1/account/consent", headers=headers,
-                        json={"version": "1.2"})
+                        json={"version": "1.3"})
         self.assertEqual(r.status_code, 204, r.text)
         with client.stream("POST", "/api/v1/chat", headers=headers,
                            json={"text": "你好"}) as s:

@@ -14,6 +14,7 @@ export interface AccountInfo {
   privacy_clauses?: {
     message_retention: string;
     ai_data_flow: string;
+    embedding: string;
   };
 }
 

@@ -28,7 +28,8 @@ from storage.errors import ConflictError, DomainError
 
 from api.deps import get_factory, rate_limit, rls_context
 from api.idempotency import body_fingerprint, idempotency_run
-from api.schemas import MemoryCreateRequest
+from api.privacy import PRIVACY_POLICY_VERSION
+from api.schemas import MemoryCreateRequest, MemorySupersedeRequest
 
 router = APIRouter(prefix="/memories", tags=["memories"],
                    dependencies=[Depends(rate_limit("api"))])  # R-2B-34
@@ -43,14 +44,21 @@ def list_memories(user=Depends(rls_context),
 
 
 @router.get("/recall")
-def recall_memories(q: str = Query(min_length=1),
+def recall_memories(request: Request,
+                    q: str = Query(min_length=1),
                     top_k: int = Query(default=5, ge=1),
                     user=Depends(rls_context),
                     factory: EngineFactory | None = Depends(get_factory)):
-    hits = recall(user.id, q, top_k=top_k, factory=factory)
+    # ⑥-4：同意覆盖当前版本的登录用户才允许触发记忆嵌入；
+    # 未同意者只走 BM25（不把内容送外部嵌入服务）。
+    embedder = getattr(request.app.state, "embedder", None)
+    allow_embeddings = user.consent_version == PRIVACY_POLICY_VERSION
+    hits = recall(user.id, q, top_k=top_k, factory=factory,
+                  embedder=embedder, allow_embeddings=allow_embeddings)
     return {"items": [{"entry_id": h.entry_id, "kind": h.kind,
                        "content": h.content, "source": h.source,
-                       "score": h.score, "confidence": h.confidence}
+                       "score": h.score, "confidence": h.confidence,
+                       "components": h.components}
                       for h in hits]}
 
 
@@ -86,6 +94,24 @@ def create_memory(payload: MemoryCreateRequest, request: Request,
 
     # 幂等命名空间 "memories"（R-M1-01）；同键并发串行（R-M1-02）
     return idempotency_run("memories", user.id, key, fingerprint, _business)
+
+
+@router.post("/{entry_id}/supersede", status_code=201)
+def supersede_memory(entry_id: int, payload: MemorySupersedeRequest,
+                     user=Depends(rls_context),
+                     factory: EngineFactory | None = Depends(get_factory)):
+    """⑥-4 纠错：作废旧记忆并写入新内容（单事务、旧条目留痕）。
+
+    404 = 不存在/他人条目（同文案防枚举）；409 = 已作废（重复纠错）。
+    新条目由后续召回懒回填向量。
+    """
+    content = payload.content.strip()
+    if not content:
+        raise DomainError("记忆内容不能为空白")
+    new_id = repo.supersede_memory(user.id, entry_id, content,
+                                   source="user", factory=factory)
+    MemoryManager().invalidate_user(user.id)
+    return {"entry_id": new_id}
 
 
 @router.delete("/{entry_id}", status_code=204)

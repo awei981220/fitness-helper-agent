@@ -18,7 +18,8 @@ from storage.errors import DomainError, PermissionDeniedError
 
 from api.deps import get_factory, rate_limit, rls_context, rls_context_allow_deleted
 from api.privacy import (
-    AI_DATA_FLOW_CLAUSE, MESSAGE_RETENTION_CLAUSE, PRIVACY_POLICY_VERSION,
+    AI_DATA_FLOW_CLAUSE, EMBEDDING_CLAUSE, MESSAGE_RETENTION_CLAUSE,
+    PRIVACY_POLICY_VERSION,
 )
 from api.schemas import AccountDeleteRequest, ConsentRequest
 from api.security import verify_password
@@ -51,6 +52,7 @@ def get_account(user=Depends(rls_context),
         "privacy_clauses": {
             "message_retention": MESSAGE_RETENTION_CLAUSE,
             "ai_data_flow": AI_DATA_FLOW_CLAUSE,
+            "embedding": EMBEDDING_CLAUSE,
         },
     }
 
