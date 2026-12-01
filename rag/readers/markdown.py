@@ -39,7 +39,9 @@ def parse_frontmatter(text: str) -> tuple[dict, str]:
         key, _, value = line.partition(":")
         key = key.strip()
         value = value.strip()
-        if value.startswith("[") and value.endswith("]"):
+        if len(value) >= 2 and value[0] == value[-1] == '"':
+            value = value[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        elif value.startswith("[") and value.endswith("]"):
             inner = value[1:-1].strip()
             value = tuple(part.strip() for part in inner.split(",") if part.strip())
         meta[key] = value
