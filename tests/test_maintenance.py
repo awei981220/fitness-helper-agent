@@ -530,13 +530,35 @@ class TestRunMaintenance(MaintenanceTestBase):
         self.assertEqual(set(by_name), {
             "purge_due_deletions", "purge_expired_password_resets",
             "purge_expired_refresh_tokens", "purge_expired_revoked_tokens",
-            "archive_stale_sessions",
-            "purge_decided_memory_candidates"})
+            "archive_stale_sessions", "purge_decided_memory_candidates",
+            # ⑥-5：情景记忆巩固每日固定执行
+            "consolidate_memories"})
         self.assertTrue(all(t.status == "ok" for t in report.tasks))
         self.assertEqual(by_name["purge_expired_password_resets"].rows, 1)
         self.assertEqual(by_name["archive_stale_sessions"].rows, 1)
+        self.assertEqual(by_name["consolidate_memories"].status, "ok")
         self.assertEqual(
             by_name["archive_stale_sessions"].detail["archived_sessions"], 1)
+
+    def test_consolidation_task_creates_weekly_report(self):
+        """⑥-5：维护轮次固定执行情景记忆巩固（周报落库、行数入报告）。"""
+        from datetime import date as _date, time as _time
+        from _support import create_backdated_user
+        uid = create_backdated_user("consolidate", 30)
+        today = _date.today()
+        monday = today - timedelta(days=today.isoweekday() - 1)
+        start = monday - timedelta(weeks=1)
+        repo.upsert_body_record(uid, start + timedelta(days=1),
+                                weight_kg=70.0)
+        report = run_maintenance(now=datetime.combine(today, _time(3, 0)))
+        by_name = {t.name: t for t in report.tasks}
+        self.assertEqual(report.exit_code, 0)
+        self.assertEqual(by_name["consolidate_memories"].status, "ok")
+        self.assertEqual(by_name["consolidate_memories"].rows, 1)
+        reports = [entry for entry in repo.list_memory_entries(uid)
+                   if entry.get("dedupe_key")]
+        self.assertEqual(len(reports), 1)
+        self.assertIn("7 天平均体重 70.0kg", reports[0]["content"])
 
     def test_partial_failure_does_not_block_others(self):
         """G-06：一项失败（error）不影响其余任务执行。"""
@@ -656,7 +678,7 @@ class TestMaintenanceCli(MaintenanceTestBase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         summary = json.loads(proc.stdout)
         self.assertEqual(summary["exit_code"], 0)
-        self.assertEqual(len(summary["tasks"]), 6)
+        self.assertEqual(len(summary["tasks"]), 7)
         self.assertTrue(all(t["status"] == "ok" for t in summary["tasks"]))
 
     def test_cli_lock_conflict_exit_2(self):

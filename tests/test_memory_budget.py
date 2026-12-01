@@ -88,6 +88,31 @@ class TestContextBudget(unittest.TestCase):
         self.assertLessEqual(estimate_tokens(result.knowledge_blocks[0]),
                              KNOWLEDGE_BLOCK_TOKEN_BUDGET)
 
+    def test_history_summary_counts_against_budget(self):
+        """⑥-5（R-⑥4 观察项 3）：早前对话摘要纳入 4000 总预算记账。"""
+        summary = "摘" * 60
+        history = [{"role": "user", "content": "历" * 30} for _ in range(4)]
+        result = assemble("sys", history=history, history_summary=summary,
+                          budget=100)
+        self.assertEqual(result.used["summary"], 60)
+        self.assertEqual(result.used["remaining"], 40)
+        self.assertIn("[早前对话摘要] " + summary, result.system)
+        self.assertEqual(result.used["history"], 30)
+        self.assertEqual(len(result.messages), 1)
+
+    def test_summary_accounting_with_knowledge_and_memory(self):
+        summary = "摘" * 100
+        result = assemble(
+            "sys", knowledge_blocks=["知" * 200],
+            memory_blocks=["记" * 100], history_summary=summary,
+            history=[{"role": "user", "content": "历" * 50}],
+            budget=CONTEXT_TOKEN_BUDGET_DEFAULT)
+        self.assertEqual(result.used["summary"], 100)
+        expected = (CONTEXT_TOKEN_BUDGET_DEFAULT - result.used["knowledge"]
+                    - result.used["memory"] - result.used["summary"])
+        self.assertEqual(result.used["remaining"], expected)
+        self.assertIn("[早前对话摘要]", result.system)
+
 
 if __name__ == "__main__":
     unittest.main()

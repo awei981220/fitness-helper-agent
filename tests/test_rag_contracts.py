@@ -277,6 +277,53 @@ class TestEmbedderAndStore(unittest.TestCase):
         self.assertEqual(len(VectorCache.for_space(tmp, "text:fake-emb-01").load()), 2)
 
 
+class _FixedStore:
+    """固定顺序的假 Store（仅为验证 Retriever 的多样性选择）。"""
+
+    def __init__(self, hits):
+        self.hits = list(hits)
+
+    def lexical(self, query, *, k=4, filters=None):
+        return self.hits[:k]
+
+    def vector(self, vector, *, k=4, filters=None):
+        return []
+
+
+def _chunk(entry_id: str, chunk_id: str, score: float):
+    from rag.models import Chunk, ScoredChunk
+    chunk = Chunk(
+        chunk_id=chunk_id, entry_id=entry_id, modality="text",
+        title=entry_id, heading_path=entry_id, text="深蹲动作要领",
+        embed_text="深蹲动作要领", locator={}, tags=(), source="test.md",
+        content_hash="0" * 64)
+    return ScoredChunk(chunk=chunk, score=score, components={"bm25": score})
+
+
+class TestRetrieverDiversity(unittest.TestCase):
+    """⑥-5（R-⑥2-02/⑥-3 观察项 3）：同条目多块不得占满 top-k。"""
+
+    def test_other_entry_gets_slot_before_third_same_entry(self):
+        hits = [_chunk("a", "a#1", 0.9), _chunk("a", "a#2", 0.8),
+                _chunk("a", "a#3", 0.7), _chunk("b", "b#1", 0.6)]
+        with mock.patch("rag.query.logger.warning"):
+            retriever = Retriever(_FixedStore(hits), None, min_bm25=0.0)
+            results = retriever.search("深蹲", k=4)
+        entries = [hit.chunk.entry_id for hit in results]
+        self.assertEqual(entries[:3], ["a", "a", "b"])
+        # 其余条目不足时才回填同条目块（仍填满 top-k）
+        self.assertEqual(entries, ["a", "a", "b", "a"])
+
+    def test_overflow_fills_top_k_when_no_alternative(self):
+        hits = [_chunk("a", f"a#{index}", 1.0 - index / 10)
+                for index in range(1, 4)]
+        with mock.patch("rag.query.logger.warning"):
+            retriever = Retriever(_FixedStore(hits), None, min_bm25=0.0)
+            results = retriever.search("深蹲", k=3)
+        self.assertEqual([hit.chunk.entry_id for hit in results],
+                         ["a", "a", "a"])
+
+
 class TestRegistryAndIngest(unittest.TestCase):
     def test_registry_whitelist(self):
         self.assertIsInstance(build_reader("markdown"), MarkdownReader)

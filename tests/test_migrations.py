@@ -841,5 +841,100 @@ class Test2CMigration(MigrationTestBase):
         self.assertEqual((fk["options"] or {}).get("ondelete"), "SET NULL")
 
 
+class Test65DedupeKeyMigration(MigrationTestBase):
+    """⑥-5：memory_entries.dedupe_key 列与部分唯一索引（双引擎同形状）。"""
+
+    def _inspector(self):
+        return inspect(create_engine(f"sqlite:///{self.tmp.name}"))
+
+    def _insert_user(self, user_id: int, name: str) -> None:
+        engine = create_engine(f"sqlite:///{self.tmp.name}")
+        with engine.connect() as c:
+            c.execute(text(
+                "INSERT INTO users (id, username, password_hash, created_at,"
+                " timezone) VALUES (:i, :u, 'h', '2026-11-01 00:00:00',"
+                " 'Asia/Shanghai')"), {"i": user_id, "u": name})
+            c.commit()
+        engine.dispose()
+
+    def _insert_memory(self, user_id: int, dedupe_key: str | None) -> None:
+        engine = create_engine(f"sqlite:///{self.tmp.name}")
+        try:
+            with engine.connect() as c:
+                c.execute(text(
+                    "INSERT INTO memory_entries (user_id, kind, content,"
+                    " source, confidence, created_at, updated_at, dedupe_key)"
+                    " VALUES (:u, 'fact', '周报', 'tools', 1.0,"
+                    " '2026-11-01 00:00:00', '2026-11-01 00:00:00',"
+                    " :k)"), {"u": user_id, "k": dedupe_key})
+                c.commit()
+        finally:
+            engine.dispose()
+
+    def test_upgrade_adds_column_and_partial_unique_index(self):
+        self.upgrade()
+        insp = self._inspector()
+        cols = {c["name"] for c in insp.get_columns("memory_entries")}
+        self.assertIn("dedupe_key", cols)
+        indexes = {i["name"]: i for i in insp.get_indexes("memory_entries")}
+        self.assertIn("uq_memory_user_dedupe", indexes)
+        self.assertTrue(indexes["uq_memory_user_dedupe"]["unique"])
+        self.assertEqual(indexes["uq_memory_user_dedupe"]["column_names"],
+                         ["user_id", "dedupe_key"])
+
+    def test_partial_unique_index_enforced(self):
+        self.upgrade()
+        self._insert_user(1, "alice")
+        self._insert_user(2, "bob")
+        self._insert_memory(1, "weekly:2026-W49")
+        # 同用户同幂等键拒绝（重复执行巩固任务的数据库兜底）
+        with self.assertRaises(Exception) as ctx:
+            self._insert_memory(1, "weekly:2026-W49")
+        self.assertIn("unique", str(ctx.exception).lower())
+        # 不同用户可各自持有同周周报
+        self._insert_memory(2, "weekly:2026-W49")
+        # NULL 不参与部分唯一索引：普通记忆可重复
+        self._insert_memory(1, None)
+        self._insert_memory(1, None)
+        engine = create_engine(f"sqlite:///{self.tmp.name}")
+        with engine.connect() as c:
+            count = c.execute(text(
+                "SELECT COUNT(*) FROM memory_entries")).scalar()
+        engine.dispose()
+        self.assertEqual(count, 4)
+
+    def test_existing_rows_backfilled_with_null_and_downgrade_pairwise(self):
+        self.upgrade("e5f7a9b1c3d4")
+        self._insert_user(1, "alice")
+        engine = create_engine(f"sqlite:///{self.tmp.name}")
+        with engine.connect() as c:
+            c.execute(text(
+                "INSERT INTO memory_entries (user_id, kind, content, source,"
+                " confidence, created_at, updated_at) VALUES (1, 'fact',"
+                " '周报', 'tools', 1.0, '2026-11-01 00:00:00',"
+                " '2026-11-01 00:00:00')"))
+            c.commit()
+        engine.dispose()
+        self.upgrade()  # e5f7 → head：旧行保留，dedupe_key 为 NULL
+        engine = create_engine(f"sqlite:///{self.tmp.name}")
+        with engine.connect() as c:
+            row = c.execute(text(
+                "SELECT content, dedupe_key FROM memory_entries")).fetchone()
+        engine.dispose()
+        self.assertEqual(row, ("周报", None))
+
+        self.downgrade("e5f7a9b1c3d4")
+        insp = self._inspector()
+        cols = {c["name"] for c in insp.get_columns("memory_entries")}
+        self.assertNotIn("dedupe_key", cols)
+        self.assertNotIn("uq_memory_user_dedupe",
+                         {i["name"] for i in insp.get_indexes("memory_entries")})
+        # 往返可重建
+        self.upgrade()
+        cols = {c["name"]
+                for c in self._inspector().get_columns("memory_entries")}
+        self.assertIn("dedupe_key", cols)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -616,3 +616,69 @@ class TestMemoryCandidateExtraction(AgentTestBase):
         self.assertEqual(cands[0].candidates[0]["kind"], "fact")
         rows = repo.list_pending_candidates(self.uid)
         self.assertEqual([r.content for r in rows], ["左肩有旧伤"])
+
+    def test_extraction_skips_near_duplicate_active_memory(self):
+        """⑥-5/存储 §6.3：近重复（同 kind、Jaccard ≥ 0.85）不静默双写。"""
+        repo.add_memory_entry(self.uid, kind="preference",
+                              content="偏好早晨空腹训练", source="user",
+                              confidence=1.0)
+        llm = ScriptedLLM([
+            f"睡眠建议回复。{DISCLAIMER}",
+            '[{"kind": "preference", "content": "偏好早晨空腹训练了"}]',
+        ])
+        agent = self._agent_with_extraction(llm)
+        events = self.run_agent(agent, "我早上空腹训练状态更好")
+        from agent.events import MemoryCandidateEvent
+        self.assertFalse([e for e in events
+                          if isinstance(e, MemoryCandidateEvent)])
+        self.assertEqual(repo.list_pending_candidates(self.uid), [])
+
+    def test_extraction_skipped_at_capacity(self):
+        """⑥-5：active 条目达软上限后不再新增 Agent 候选（不再调用 LLM）。"""
+        from unittest import mock
+        repo.add_memory_entry(self.uid, kind="fact", content="已有记忆",
+                              source="user", confidence=1.0)
+        llm = ScriptedLLM([f"睡眠建议回复。{DISCLAIMER}"])
+        with mock.patch("memory.manager.MEMORY_ACTIVE_CAP", 1):
+            agent = self._agent_with_extraction(llm)
+            events = self.run_agent(agent, "给点睡眠建议")
+        done = self.finish(events)
+        self.assertEqual(done.finish_reason, "chat")
+        self.assertEqual(llm.call_count, 1)  # 仅回答，无候选提取调用
+        self.assertEqual(repo.list_pending_candidates(self.uid), [])
+
+
+class TestTrendDigestInjection(AgentTestBase):
+    """⑥-5/存储 §6.5：趋势摘要注入 context 且数字进入守卫 allowed。"""
+
+    def _agent_ready_for_chat(self, llm) -> FitnessAgent:
+        profile = self.save_valid_profile()
+        plan_json = build_plan_json(
+            profile, repo.list_exercises(exclude_contraindications=[]))
+        repo.create_plan(self.uid, plan_json)
+        assess_and_record(self.uid, profile, source="agent")
+        return self.make_agent(llm)
+
+    def test_trends_in_context_and_allowed(self):
+        repo.upsert_body_record(self.uid, date.today(), weight_kg=66.6)
+        repo.upsert_checkin(self.uid, date.today(), True, True)
+        llm = ScriptedLLM([
+            f"近期平均体重 66.6kg，打卡 1 次。{DISCLAIMER}"])
+        agent = self._agent_ready_for_chat(llm)
+        done = self.finish(self.run_agent(agent, "我最近体重怎么样"))
+        self.assertEqual(done.finish_reason, "chat")
+        trends = llm.calls[-1]["context"]["trends"]
+        self.assertEqual(trends["avg_weight"], 66.6)
+        self.assertEqual(trends["checkin_days"], 1)
+        self.assertEqual(trends["plan_week"], 1)
+        self.assertIn("66.6", done.text)
+
+    def test_trend_compute_failure_does_not_block_chat(self):
+        from unittest import mock
+        llm = ScriptedLLM([f"睡眠建议回复。{DISCLAIMER}"])
+        agent = self._agent_ready_for_chat(llm)
+        with mock.patch.object(agent._memory, "trend_digest",
+                               side_effect=RuntimeError("模拟趋势故障")):
+            done = self.finish(self.run_agent(agent, "给点睡眠建议"))
+        self.assertEqual(done.finish_reason, "chat")
+        self.assertEqual(llm.calls[-1]["context"]["trends"], {})

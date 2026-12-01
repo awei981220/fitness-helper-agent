@@ -24,6 +24,10 @@ DEFAULT_TOP_K = 4
 DEFAULT_CANDIDATE_K = 50
 DEFAULT_MIN_BM25 = 1.0
 DEFAULT_MIN_COSINE = 0.30
+# ⑥-5（R-⑥2-02/⑥-3 观察项 3）：多样性——同一 entry 在 top-k 中至多占
+# 2 个名额；先按分数装入不超过该上限的块，再用剩余名额回填同条目块
+# （候选不足时仍填满 top-k，不牺牲召回）。
+DIVERSITY_PER_ENTRY_MAX = 2
 
 
 class Retriever:
@@ -91,8 +95,24 @@ class Retriever:
         ]
         selected.sort(key=lambda item: (-item[1], item[0]))
         limit = self.top_k if k is None else k
+        # ⑥-5 多样性：同条目块先按上限（DIVERSITY_PER_ENTRY_MAX）装入，
+        # 剩余名额再回填——避免单条目多块占满 top-k。
+        diverse: list[tuple[str, float]] = []
+        overflow: list[tuple[str, float]] = []
+        per_entry: dict[str, int] = {}
+        for item in selected:
+            if len(diverse) >= limit:
+                break
+            entry_id = chunks[item[0]].entry_id
+            if per_entry.get(entry_id, 0) >= DIVERSITY_PER_ENTRY_MAX:
+                overflow.append(item)
+                continue
+            per_entry[entry_id] = per_entry.get(entry_id, 0) + 1
+            diverse.append(item)
+        if len(diverse) < limit:
+            diverse.extend(overflow[:limit - len(diverse)])
         results: list[ScoredChunk] = []
-        for chunk_id, score in selected[:limit]:
+        for chunk_id, score in diverse:
             components = {
                 "rrf": score,
                 "bm25": bm25.get(chunk_id, 0.0),

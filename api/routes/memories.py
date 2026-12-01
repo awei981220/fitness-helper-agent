@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query, Request
 
-from memory.manager import MemoryManager, recall
+from memory.manager import MEMORY_ACTIVE_CAP, MemoryManager, recall
 from storage import repository as repo
 from storage.engine import EngineFactory
 from storage.errors import ConflictError, DomainError
@@ -74,6 +74,7 @@ def create_memory(payload: MemoryCreateRequest, request: Request,
                                     "content": content})
 
     def _business() -> dict:
+        manager = MemoryManager(factory=factory)
         # 同内容查重（UX 防线）：同用户同 kind 同内容的有效条目已存在
         # 则 409，提示已存在而非静默双写；不同 kind 是不同事实，不互相
         # 拦截。精确匹配语义（大小写/内部空白不折叠）见
@@ -84,12 +85,25 @@ def create_memory(payload: MemoryCreateRequest, request: Request,
             raise ConflictError(
                 f"相同内容的记忆已存在（entry_id={existing}），"
                 "请勿重复保存")
+        # ⑥-5/存储 §6.3：近重复（同 kind、token Jaccard ≥ 0.85）不静默双写
+        near = manager.find_near_duplicate(user.id, payload.kind, content)
+        if near is not None:
+            raise ConflictError(
+                f"已有相近记忆（entry_id={near['id']}），请勿重复保存")
         entry_id = repo.add_memory_entry(user.id, kind=payload.kind,
                                          content=content, source="user",
                                          confidence=1.0, factory=factory)
         # R-2B-17：写入影响 active_memories（在快照内），共享缓存按用户
         # 失效；跨进程由 5s TTL 兜底（memory/manager.py 模块头注）。
-        MemoryManager().invalidate_user(user.id)
+        manager.invalidate_user(user.id)
+        # ⑥-5：用户显式保存不受容量限制，但超软上限时响应提示（供前端
+        # 提醒整理；不做自动删除/归档）。
+        count = manager.active_memory_count(user.id)
+        if count > MEMORY_ACTIVE_CAP:
+            return {"entry_id": entry_id,
+                    "capacity_warning": (
+                        f"当前有效记忆 {count} 条，已超过软上限 "
+                        f"{MEMORY_ACTIVE_CAP} 条，建议整理")}
         return {"entry_id": entry_id}
 
     # 幂等命名空间 "memories"（R-M1-01）；同键并发串行（R-M1-02）

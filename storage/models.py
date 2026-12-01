@@ -241,6 +241,12 @@ class MemoryEntry(Base):
                         name="ck_memory_kind"),
         CheckConstraint("source IN ('tools', 'agent', 'user')",
                         name="ck_memory_source"),
+        # ⑥-5/存储 §4.2：巩固任务幂等键（如 weekly:2026-W49）——
+        # 部分唯一索引（仅非 NULL 参与），重复执行不产生重复周报；
+        # 双引擎同形状（SQLite/PostgreSQL 均支持 partial index）。
+        Index("uq_memory_user_dedupe", "user_id", "dedupe_key", unique=True,
+              sqlite_where=text("dedupe_key IS NOT NULL"),
+              postgresql_where=text("dedupe_key IS NOT NULL")),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -260,6 +266,9 @@ class MemoryEntry(Base):
     # 2B/B2-4：墓碑列——删除时 content 置空、行与 superseded_by 链保留（可审计）
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime)
     deleted_by: Mapped[str | None] = mapped_column(String(16))  # user/agent/system
+    # ⑥-5：巩固任务幂等键（weekly:<ISO 周>）；普通记忆为 NULL，
+    # 不参与部分唯一索引。
+    dedupe_key: Mapped[str | None] = mapped_column(String(64))
 
 
 class MemoryEmbedding(Base):

@@ -4,7 +4,8 @@
 - facts / plan JSON 不占 4000 总预算，也不因知识/记忆超限被裁剪；
 - 知识块：800 token 硬上限；单块 ≤600 字（软上限，超限整块丢弃）；
 - 记忆块：600 token 硬上限；单条 ≤300 字、最多 5 条（软上限）；
-- 历史消息：4000 − 知识实际 − 记忆实际，从最旧裁剪，至少保留最新一条；
+- 历史消息：4000 − 知识实际 − 记忆实际 − 摘要，从最旧裁剪，至少保留最新一条；
+- 早前对话摘要（⑥-5）：计入 4000 总预算，挂在 system 末尾（前缀不变）；
 - 装载规则：按分数/给定顺序逐条装入，下一条超预算即**停止**（不截断、不跳块）。
 
 本模块不读环境变量、不依赖具体检索实现，便于单测。
@@ -99,6 +100,7 @@ def assemble(
     knowledge_note: str = "",
     memory_note: str = "",
     knowledge_item_char_max: int = KNOWLEDGE_ITEM_CHAR_MAX,
+    history_summary: str = "",
 ) -> AssembledContext:
     """组装系统提示与消息窗口；facts/plan 原样进入 context，不占预算。"""
     budget = _validate_budget(budget)
@@ -108,7 +110,11 @@ def assemble(
     memory, memory_used, memory_dropped = _load_blocks(
         memory_blocks, token_budget=MEMORY_BLOCK_TOKEN_BUDGET,
         item_char_max=MEMORY_ITEM_CHAR_MAX, max_items=MEMORY_ITEM_MAX)
-    remaining = max(0, budget - knowledge_used - memory_used)
+    # ⑥-5（R-⑥4 观察项 3）：早前对话摘要同样占用 4000 总预算，
+    # 不再"系统提示之外不计账"。
+    summary_text = (history_summary or "").strip()
+    summary_used = estimate_tokens(summary_text)
+    remaining = max(0, budget - knowledge_used - memory_used - summary_used)
     kept_history = _trim_history(history, remaining)
 
     assembled_system = system
@@ -120,6 +126,8 @@ def assemble(
         assembled_system += ("\n\n" + memory_note
                              + "\n<memory>\n" + "\n\n".join(memory)
                              + "\n</memory>")
+    if summary_text:
+        assembled_system += "\n\n[早前对话摘要] " + summary_text
     return AssembledContext(
         system=assembled_system,
         messages=kept_history,
@@ -129,6 +137,7 @@ def assemble(
         used={
             "knowledge": knowledge_used,
             "memory": memory_used,
+            "summary": summary_used,
             "history": sum(estimate_tokens(str(m.get("content") or ""))
                            for m in kept_history),
             "remaining": remaining,

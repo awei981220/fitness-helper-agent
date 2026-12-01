@@ -1375,9 +1375,11 @@ class TestPgMaintenance(TestPgRLS):
                          [])
         self.assertIsNotNone(repo.get_session_summary(sid, uid,
                                                       factory=self.factory))
-        # 幂等重跑：零追加零计数（G-31）
+        # 幂等重跑：零追加零计数（G-31）；⑥-5 后任务清单末尾为
+        # consolidate_memories（无体检数据 → rows 0），归档按名取。
         rerun = run_maintenance(now=self.NOW, factory=self.factory)
-        self.assertEqual(rerun.tasks[-1].rows, 0)
+        rerun_by_name = {t.name: t for t in rerun.tasks}
+        self.assertEqual(rerun_by_name["archive_stale_sessions"].rows, 0)
 
     def test_app_role_rejected_by_maintenance_guard(self):
         """G-05：应用角色跑维护任务被 fail-loud 拒绝（不假成功）。"""
@@ -1544,6 +1546,68 @@ class TestPgMemoryDedup(PostgresTestBase):
         repo.delete_memory(uid, second, factory=self.factory)
         self.assertIsNone(repo.find_active_memory_by_content(
             uid, "fact", "临时笔记", factory=self.factory))
+
+
+class TestPgMemoryConsolidation(PostgresTestBase):
+    """⑥-5：dedupe_key 部分唯一索引 + 周报巩固幂等/并发（真实 PG）。"""
+
+    def test_dedupe_key_partial_unique_and_cross_user(self):
+        alice = self.make_user("alice")
+        bob = self.make_user("bob")
+        repo.add_memory_entry(alice, kind="fact", content="第 49 周周报",
+                              source="tools", dedupe_key="weekly:2026-W49",
+                              factory=self.factory)
+        with self.assertRaises(ConflictError):
+            repo.add_memory_entry(alice, kind="fact", content="重复周报",
+                                  source="tools",
+                                  dedupe_key="weekly:2026-W49",
+                                  factory=self.factory)
+        # 不同用户可各自持有同周周报
+        repo.add_memory_entry(bob, kind="fact", content="第 49 周周报",
+                              source="tools", dedupe_key="weekly:2026-W49",
+                              factory=self.factory)
+        # NULL 不参与部分唯一索引：普通记忆可重复
+        repo.add_memory_entry(alice, kind="fact", content="普通记忆一",
+                              factory=self.factory)
+        repo.add_memory_entry(alice, kind="fact", content="普通记忆二",
+                              factory=self.factory)
+        entries = repo.list_memory_entries(alice, factory=self.factory)
+        self.assertEqual(len([e for e in entries if e["dedupe_key"]]), 1)
+
+    def test_consolidation_idempotent_and_concurrent(self):
+        from datetime import date, datetime, time, timedelta
+        from memory.consolidation import consolidate_memories
+        from _support import create_backdated_user
+
+        uid = create_backdated_user("consolidate", 60, factory=self.factory)
+        start = self._last_completed_week_start()
+        repo.upsert_body_record(uid, start + timedelta(days=1),
+                                weight_kg=70.0, factory=self.factory)
+        now = datetime.combine(date.today(), time(3, 0))
+        first = consolidate_memories(now=now, factory=self.factory)
+        self.assertEqual(first["created"], 1, first)
+        second = consolidate_memories(now=now, factory=self.factory)
+        self.assertEqual(second["created"], 0, second)
+        self.assertEqual(len(self._weekly_reports(uid)), 1)
+
+        # 并发巩固：部分唯一索引兜底，恰好落一条、无异常上抛
+        results: list[dict] = []
+        self.run_threads(lambda i: results.append(
+            consolidate_memories(now=now, factory=self.factory)))
+        self.assertEqual(len(results), self.THREADS)
+        self.assertTrue(all(item["errors"] == 0 for item in results))
+        self.assertEqual(len(self._weekly_reports(uid)), 1)
+
+    @staticmethod
+    def _last_completed_week_start() -> "date":
+        from datetime import date, timedelta
+        today = date.today()
+        monday = today - timedelta(days=today.isoweekday() - 1)
+        return monday - timedelta(weeks=1)
+
+    def _weekly_reports(self, user_id: int) -> list[dict]:
+        return [entry for entry in repo.list_memory_entries(
+            user_id, factory=self.factory) if entry.get("dedupe_key")]
 
 
 class TestPgLongUserAgent(PostgresTestBase):

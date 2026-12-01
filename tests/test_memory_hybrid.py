@@ -135,6 +135,37 @@ class TestHybridRecall(_Base):
         self.assertEqual(
             repo.get_memory_embeddings(bob, [bob_entry]), {})
 
+    def test_backfill_single_user_failure_isolated(self):
+        """⑥-5（R-⑥4 观察项 2）：单用户异常不中断整轮回填。"""
+        from unittest import mock
+
+        from api.privacy import PRIVACY_POLICY_VERSION
+        from maintenance.embeddings import backfill_memory_embeddings
+        repo.record_consent(self.uid, PRIVACY_POLICY_VERSION)
+        alice_entry = repo.add_memory_entry(
+            self.uid, kind="fact", content="左膝旧伤")
+        bob = repo.create_user("bob", "h")
+        repo.record_consent(bob, PRIVACY_POLICY_VERSION)
+        bob_entry = repo.add_memory_entry(bob, kind="fact", content="右肩旧伤")
+
+        real_list = repo.list_memory_entries
+
+        def flaky(user_id, *args, **kwargs):
+            if user_id == self.uid:
+                raise RuntimeError("模拟单用户仓储故障")
+            return real_list(user_id, *args, **kwargs)
+
+        with mock.patch.object(repo, "list_memory_entries",
+                               side_effect=flaky):
+            result = backfill_memory_embeddings(
+                embedder=_KeywordEmbedder(), factory=None)
+        self.assertEqual(result["errors"], 1)
+        self.assertEqual(result["embedded"], 1)
+        self.assertEqual(
+            repo.get_memory_embeddings(self.uid, [alice_entry]), {})
+        self.assertIn(bob_entry, repo.get_memory_embeddings(
+            bob, [bob_entry], model="keyword-1", dim=2))
+
 
 if __name__ == "__main__":
     unittest.main()

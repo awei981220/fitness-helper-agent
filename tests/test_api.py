@@ -696,6 +696,34 @@ class TestMemoryCreate(ApiTestBase):
         bob_ok = self._create(headers_b, content="每周三练")
         self.assertEqual(bob_ok.status_code, 201, bob_ok.text)
 
+    def test_near_duplicate_content_conflict(self):
+        """⑥-5/存储 §6.3：同 kind 近重复（Jaccard ≥ 0.85）不静默双写。"""
+        headers = self.auth("alice")
+        first = self._create(headers, content="偏好早晨空腹训练")
+        self.assertEqual(first.status_code, 201, first.text)
+        near = self._create(headers, content="偏好早晨空腹训练了")
+        self.assertEqual(near.status_code, 409, near.text)
+        self.assertEqual(near.json()["error"]["code"], "conflict")
+        self.assertIn("相近", near.json()["error"]["detail"])
+        # 不同 kind 不互为近重复
+        other_kind = self._create(headers, kind="preference",
+                                  content="偏好早晨空腹训练了")
+        self.assertEqual(other_kind.status_code, 201, other_kind.text)
+
+    def test_explicit_save_over_capacity_returns_warning(self):
+        """⑥-5：显式保存不受容量限制，但超软上限时响应提示。"""
+        from unittest import mock
+        headers = self.auth("alice")
+        with mock.patch("memory.manager.MEMORY_ACTIVE_CAP", 1), \
+                mock.patch("api.routes.memories.MEMORY_ACTIVE_CAP", 1):
+            first = self._create(headers, content="偏好早晨训练")
+            self.assertEqual(first.status_code, 201, first.text)
+            self.assertNotIn("capacity_warning", first.json())
+            second = self._create(headers, content="喜欢游泳")
+            self.assertEqual(second.status_code, 201, second.text)
+            self.assertIn("capacity_warning", second.json())
+            self.assertIn("软上限 1", second.json()["capacity_warning"])
+
     def test_duplicate_check_ignores_superseded_and_deleted(self):
         """已作废/已删除条目不占查重位：留痕行不阻断重新保存。"""
         headers = self.auth("alice")

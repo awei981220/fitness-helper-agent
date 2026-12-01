@@ -16,8 +16,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # 支持单模块运行（R-1A-15）
 
 from memory.manager import (
-    _SNAPSHOT_CACHE,
-    SNAPSHOT_CACHE_MAX_ENTRIES, SNAPSHOT_TTL_SECONDS, MemoryManager, recall,
+    _SNAPSHOT_CACHE, DEDUPE_JACCARD, MEMORY_ACTIVE_CAP,
+    SNAPSHOT_CACHE_MAX_ENTRIES, SNAPSHOT_TTL_SECONDS, MemoryManager,
+    jaccard_similarity, recall,
 )
 from storage import repository as repo
 from storage.engine import init_db
@@ -265,6 +266,59 @@ class TestUserSnapshot(MemoryTestBase):
         uid = self.make_user()
         with self.assertRaises(DomainError):
             self.mgr.get_user_snapshot(uid, weight_days=0)
+
+
+class TestMemoryGovernance(MemoryTestBase):
+    """⑥-5/存储 §6.3：近重复判定（Jaccard ≥ 0.85）与容量软上限（200）。"""
+
+    def test_constants_match_design(self):
+        self.assertEqual(DEDUPE_JACCARD, 0.85)
+        self.assertEqual(MEMORY_ACTIVE_CAP, 200)
+
+    def test_jaccard_and_near_duplicate(self):
+        self.assertAlmostEqual(
+            jaccard_similarity("偏好早晨空腹训练", "偏好早晨空腹训练了"),
+            0.875)
+        self.assertEqual(jaccard_similarity("每周三练腿", "每周三练腿。"), 1.0)
+        self.assertEqual(jaccard_similarity("", "任意内容"), 0.0)
+
+        uid = self.make_user()
+        existing = self.mgr.remember(uid, kind="preference",
+                                     content="偏好早晨空腹训练",
+                                     source="user")
+        near = self.mgr.find_near_duplicate(
+            uid, "preference", "偏好早晨空腹训练了")
+        self.assertIsNotNone(near)
+        self.assertEqual(near["id"], existing)
+        # 不同 kind 是不同事实，不互为近重复
+        self.assertIsNone(self.mgr.find_near_duplicate(
+            uid, "fact", "偏好早晨空腹训练了"))
+        self.assertIsNone(self.mgr.find_near_duplicate(
+            uid, "preference", "完全无关的另一条偏好"))
+
+    def test_active_capacity_soft_limit(self):
+        uid = self.make_user()
+        with mock.patch("memory.manager.MEMORY_ACTIVE_CAP", 2):
+            self.assertFalse(self.mgr.is_at_capacity(uid))
+            self.mgr.remember(uid, kind="fact", content="记忆一", source="user")
+            self.mgr.remember(uid, kind="fact", content="记忆二", source="user")
+            self.assertTrue(self.mgr.is_at_capacity(uid))
+            # 用户显式保存不受软上限限制（只拒绝新的 Agent 候选）
+            self.mgr.remember(uid, kind="fact", content="记忆三", source="user")
+            self.assertEqual(self.mgr.active_memory_count(uid), 3)
+
+    def test_capacity_ignores_superseded_and_deleted(self):
+        uid = self.make_user()
+        first = self.mgr.remember(uid, kind="fact", content="旧记忆",
+                                  source="user")
+        with mock.patch("memory.manager.MEMORY_ACTIVE_CAP", 1):
+            self.assertTrue(self.mgr.is_at_capacity(uid))
+            self.mgr.supersede(uid, first, "新记忆", source="user")
+            # 作废后 active 计数下降（新条目占 1，仍达上限）
+            self.assertTrue(self.mgr.is_at_capacity(uid))
+            active = self.mgr.list_memories(uid)
+            self.mgr.delete_memory(uid, active[0]["id"])
+            self.assertFalse(self.mgr.is_at_capacity(uid))
 
 
 if __name__ == "__main__":

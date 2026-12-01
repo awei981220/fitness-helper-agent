@@ -22,7 +22,7 @@ from dataclasses import asdict
 from typing import AsyncIterator, Protocol
 
 from memory.manager import (
-    CONTEXT_TOKEN_BUDGET_DEFAULT, MemoryManager, recall,
+    CONTEXT_TOKEN_BUDGET_DEFAULT, MEMORY_ACTIVE_CAP, MemoryManager, recall,
 )
 from storage import repository as repo
 from storage.engine import EngineFactory
@@ -599,8 +599,17 @@ class FitnessAgent:
         knowledge_hits = await self._search_knowledge(text)
         knowledge_blocks, citations, knowledge_items = self._format_knowledge(
             [hit.chunk for hit in knowledge_hits])
+        # ⑥-5：情景记忆趋势摘要（与周报共用确定性计算）——注入
+        # context["trends"]，其数字一并进入守卫 allowed；计算失败不阻断回答。
+        trends: dict = {}
+        try:
+            trends = await self._run(self._memory.trend_digest, user_id, 7)
+        except Exception:  # noqa: BLE001——趋势非关键路径
+            logger.warning("趋势摘要计算失败，跳过注入 trace=%s",
+                           trace_id, exc_info=True)
         # ⑥-4：统一预算组装（知识 800 / 记忆 600 / 历史剩余；超限停止）；
         # 头部余量使单块按 700 字判定，正文仍受 ≤600 字约束。
+        # ⑥-5：早前对话摘要纳入同一预算记账（assemble 内挂到 system 末尾）。
         assembled = assemble(
             CHAT_SYSTEM, facts=facts, plan=plan,
             knowledge_blocks=knowledge_blocks,
@@ -608,19 +617,21 @@ class FitnessAgent:
             history=list(history), budget=self._token_budget,
             knowledge_note=KNOWLEDGE_BLOCK_NOTE,
             memory_note=MEMORY_BLOCK_NOTE,
-            knowledge_item_char_max=700)
+            knowledge_item_char_max=700,
+            history_summary=summary or "")
         system = assembled.system
-        if summary:
-            system += "\n\n[早前对话摘要] " + summary
         context = {"facts": facts, "memory": [asdict(h) for h in hits],
-                   "plan": plan, "knowledge": knowledge_items}
+                   "plan": plan, "knowledge": knowledge_items,
+                   "trends": trends}
         self._check_cancelled(key)
         # R-2B-10：允许数字集含计划与记忆数字——聊计划引用计划内数字
-        # 不得被判无来源；⑥-3：知识块数字同样进入 allowed（§8.4.1）
+        # 不得被判无来源；⑥-3：知识块数字同样进入 allowed（§8.4.1）；
+        # ⑥-5：趋势摘要数字同样可溯。
         allowed = guard.collect_allowed_numbers(
             {"facts": facts, "plan": plan,
              "memory": [asdict(h) for h in hits],
-             "knowledge": knowledge_items})
+             "knowledge": knowledge_items,
+             "trends": trends})
         allowed_citations = {item["key"] for item in citations}
         # handle_message 入口已落库本轮用户消息——history 末尾即当前消息，
         # 直接续接，不再重复追加；预算裁剪由 assemble 统一执行。
@@ -692,7 +703,20 @@ class FitnessAgent:
         降级口径：LLM 调用失败/输出非 JSON/校验全不过——一律跳过
         （记 warning 日志），绝不让候选提取影响本轮回答。确认/拒绝
         由用户在记忆页经 API 收口（未经确认不得注入上下文）。
+
+        ⑥-5 治理（存储 §6.3）：active 条目达软上限（200）后不再新增
+        Agent 候选；与已有记忆 token 集合 Jaccard ≥ 0.85 的近重复
+        候选直接跳过（不静默双写）。
         """
+        try:
+            at_capacity = await self._run(self._memory.is_at_capacity,
+                                          user_id)
+        except Exception:  # noqa: BLE001——容量检查失败不阻断回答
+            at_capacity = False
+        if at_capacity:
+            logger.info("候选提取：user=%s 记忆已达软上限 %d，本轮跳过",
+                        user_id, MEMORY_ACTIVE_CAP)
+            return []
         try:
             messages = await self._run(
                 repo.list_messages, session_id, user_id,
@@ -731,6 +755,16 @@ class FitnessAgent:
                 continue
             if any(c["content"] == content and c["kind"] == kind
                    for c in saved):
+                continue
+            # ⑥-5：近重复（同 kind、token Jaccard ≥ 0.85）不静默双写
+            try:
+                near = await self._run(
+                    self._memory.find_near_duplicate, user_id, kind, content)
+            except Exception:  # noqa: BLE001——治理检查失败不阻断主链路
+                near = None
+            if near is not None:
+                logger.info("候选提取：与已有记忆近重复（entry_id=%s），跳过",
+                            near.get("id"))
                 continue
             try:
                 cid = await self._run(

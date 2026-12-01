@@ -36,11 +36,13 @@ from datetime import datetime, timezone
 
 from storage import repository as repo
 from storage.engine import EngineFactory, get_database_url
+from memory.consolidation import trend_digest as _trend_digest
 from memory.embeddings import MemoryEmbeddings
 from memory.snapshot import UserSnapshot
 from rag.bm25 import BM25Index
 from rag.errors import EmbeddingError
 from rag.fusion import cosine, rrf
+from rag.text import tokenize
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +67,9 @@ RECALL_VECTOR_MIN_COSINE = 0.30
 RECENCY_HALF_LIFE_DAYS = 90
 # 2B/B2-6：上下文 token 预算（估算口径见 _estimate_tokens）
 CONTEXT_TOKEN_BUDGET_DEFAULT = 4000
+# ⑥-5/存储 §6.3：近重复判定与每用户 active 条目软上限（单一事实源）
+DEDUPE_JACCARD = 0.85
+MEMORY_ACTIVE_CAP = 200
 
 
 @dataclass
@@ -85,6 +90,31 @@ def _recency(updated_at) -> float:
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     age_days = max(0.0, (now - updated_at).total_seconds() / 86400.0)
     return 0.5 ** (age_days / RECENCY_HALF_LIFE_DAYS)
+
+
+def jaccard_similarity(left: str, right: str) -> float:
+    """token 集合 Jaccard（复用 rag.text 的 CJK bigram + ASCII 词口径；
+    空集/空文本返回 0，避免除零与误报）。"""
+    left_tokens = set(tokenize(left or ""))
+    right_tokens = set(tokenize(right or ""))
+    if not left_tokens or not right_tokens:
+        return 0.0
+    return len(left_tokens & right_tokens) / len(left_tokens | right_tokens)
+
+
+def find_near_duplicate(entries: list[dict], kind: str, content: str, *,
+                        threshold: float = DEDUPE_JACCARD) -> dict | None:
+    """在同 kind 的 active 条目中找 token Jaccard ≥ 阈值的近重复。
+
+    返回命中的条目 dict（调用方据此提示既有 entry_id）；无命中返回 None。
+    """
+    for entry in entries:
+        if entry.get("kind") != kind:
+            continue
+        score = jaccard_similarity(content, entry.get("content") or "")
+        if score >= threshold:
+            return entry
+    return None
 
 
 def recall(user_id: int, query: str, top_k: int = 5, factory=None, *,
@@ -305,6 +335,30 @@ class MemoryManager:
     def list_memories(self, user_id: int, kind: str | None = None) -> list[dict]:
         """用户查看自己的记忆（数据权利接口；默认不含作废与已删除条目）。"""
         return repo.list_memory_entries(user_id, kind=kind)
+
+    # ------------------------------------------------------------------
+    # ⑥-5：容量与近重复治理（存储 §6.3）
+    # ------------------------------------------------------------------
+
+    def active_memory_count(self, user_id: int) -> int:
+        return len(repo.list_memory_entries(user_id, factory=self._factory))
+
+    def is_at_capacity(self, user_id: int) -> bool:
+        """每用户 active 条目软上限（超限后拒绝新的 Agent 候选）。"""
+        return self.active_memory_count(user_id) >= MEMORY_ACTIVE_CAP
+
+    def find_near_duplicate(self, user_id: int, kind: str, content: str) -> dict | None:
+        """同用户同 kind 的近重复条目（Jaccard ≥ DEDUPE_JACCARD）。"""
+        entries = repo.list_memory_entries(user_id, kind=kind,
+                                           factory=self._factory)
+        return find_near_duplicate(entries, kind, content)
+
+    # ------------------------------------------------------------------
+    # ⑥-5：情景记忆趋势摘要（与周报共用 memory.consolidation 计算）
+    # ------------------------------------------------------------------
+
+    def trend_digest(self, user_id: int, days: int = 7) -> dict:
+        return _trend_digest(user_id, days, factory=self._factory)
 
     def delete_memory(self, user_id: int, entry_id: int,
                       deleted_by: str = "user") -> None:

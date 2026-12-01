@@ -16,11 +16,14 @@ from sqlalchemy import func, select
 
 from storage import repository as repo
 from storage.engine import EngineFactory, session_scope
+from memory.consolidation import consolidate_memories
 from maintenance.embeddings import backfill_memory_embeddings
 
-# 任务清单（顺序即执行顺序）：账号硬删 → 三类令牌清扫 → 会话归档。
-# 全部为系统级按时间扫描函数（隔离审计白名单登记，无 user_id）；
-# 运行期经 getattr(repo, name) 解析，便于测试注入故障与动态替换。
+# 任务清单（顺序即执行顺序）：账号硬删 → 三类令牌清扫 → 会话归档
+# → 已决候选清除；⑥-5 情景记忆巩固在 TASKS 之后固定追加，⑥-4 向量
+# 回填仅在注入嵌入器时再追加。全部为系统级按时间/按用户扫描函数
+# （隔离审计白名单登记，无 user_id）；运行期经 getattr(repo, name)
+# 解析，便于测试注入故障与动态替换。
 TASKS: tuple[str, ...] = (
     "purge_due_deletions",
     "purge_expired_password_resets",
@@ -32,6 +35,10 @@ TASKS: tuple[str, ...] = (
 )
 
 LOCK_FILE_NAME = ".fitness_maintenance.lock"
+
+# ⑥-5/存储 §13：首次上线回填最近 N 个完整 ISO 周的周报（幂等，
+# 之后每日调度只补新完成的周）。
+CONSOLIDATION_WEEKS_BACKFILL = 4
 
 # PG 全局互斥锁 key（G-26/R-3A-02）：备份、滚动清理、维护整轮在 PG 上
 # 共用同一把会话级 advisory 锁（SQLite 侧对应物为运行目录文件锁）。
@@ -200,9 +207,10 @@ def _run_one(name: str, fn, now: datetime | None,
                 return TaskResult(name=name, status="lock_conflict",
                                   error="advisory 锁被占用，上一轮仍在跑")
         result = fn(now=now, factory=factory)
-    if isinstance(result, dict):  # archive_stale_sessions 返回结构化结果
+    if isinstance(result, dict):  # archive_stale_sessions 等结构化结果
         return TaskResult(name=name, status="ok",
-                          rows=result.get("deleted_messages", 0),
+                          rows=int(result.get(
+                              "rows", result.get("deleted_messages", 0))),
                           detail=result)
     return TaskResult(name=name, status="ok", rows=int(result))
 
@@ -216,6 +224,8 @@ def run_maintenance(now: datetime | None = None,
     - PG：每项任务独立事务 + pg_try_advisory_xact_lock 事务级互斥；
     - SQLite：整轮非阻塞文件锁（运行目录），冲突抛 MaintenanceLockError
       由 CLI 映射 exit code 2；
+    - 任务顺序：TASKS（保留策略）→ ⑥-5 情景记忆巩固（固定）→
+      ⑥-4 向量回填（仅注入 embedder 时追加）；
     - 连接来源（G-05/R-2C-03）：显式 factory 优先；否则 url 参数；
       否则环境变量 BACKUP_DB_URL（维护专用角色连接串，owner 或
       BYPASSRLS）——以独立 EngineFactory 实例连接，不进全局工厂缓存，
@@ -246,8 +256,19 @@ def run_maintenance(now: datetime | None = None,
             except Exception as exc:  # 失败一项不影响其余（G-06）
                 results.append(TaskResult(name=name, status="error",
                                           error=str(exc)))
-        # ⑥-4：仅配置嵌入器时追加向量回填任务（未配置时保持既有 6 任务
-        # 契约，避免无嵌入部署的维护退出码被"未配置"污染）。
+        # ⑥-5：情景记忆巩固每日执行（无嵌入部署同样需要周报）。
+        # 放在向量回填之前——本轮回填可顺带覆盖新生成的周报。
+        try:
+            results.append(_run_one(
+                "consolidate_memories",
+                lambda **kwargs: consolidate_memories(
+                    weeks_backfill=CONSOLIDATION_WEEKS_BACKFILL, **kwargs),
+                now, f))
+        except Exception as exc:  # noqa: BLE001
+            results.append(TaskResult(name="consolidate_memories",
+                                      status="error", error=str(exc)))
+        # ⑥-4：仅配置嵌入器时追加向量回填任务（未配置时保持既有
+        # 无嵌入部署契约，避免维护退出码被"未配置"污染）。
         if embedder is not None:
             try:
                 results.append(_run_one(

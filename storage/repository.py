@@ -405,11 +405,13 @@ def upsert_body_record(user_id: int, record_date: date,
 
 def list_body_records(user_id: int, order: str | None = None,
                       limit: int | None = None, *, days: int | None = None,
+                      since: date | None = None, until: date | None = None,
                       factory: EngineFactory | None = None) -> list[dict]:
     """按日期读取体重趋势（B1-6：`order`/`limit` 语义化）。
 
     - `order`："asc"（默认，旧的无参行为）或 "desc"；非法值抛 DomainError；
     - `limit`：最多返回条数，须为正整数；
+    - `since`/`until`：可选闭区间日期过滤（⑥-5 巩固按周取数）；
     - `days`：**废弃别名，保留一个版本**。等价旧行为：`days=N` = `limit=N`
       且倒序（未显式传 `order` 时）；若显式传 `order` 则以 `order` 为准。
       新代码请改用 `order`/`limit`。
@@ -431,6 +433,10 @@ def list_body_records(user_id: int, order: str | None = None,
         raise DomainError(f"limit 必须是正整数，实际: {limit!r}")
     with session_scope(factory=factory) as s:
         q = select(BodyRecord).where(BodyRecord.user_id == user_id)
+        if since is not None:
+            q = q.where(BodyRecord.record_date >= since)
+        if until is not None:
+            q = q.where(BodyRecord.record_date <= until)
         direction = (BodyRecord.record_date.asc() if order == "asc"
                      else BodyRecord.record_date.desc())
         q = q.order_by(direction)
@@ -717,10 +723,16 @@ def upsert_checkin(user_id: int, checkin_date: date,
             factory=factory)
 
 
-def list_checkins(user_id: int, days: int | None = None,
+def list_checkins(user_id: int, days: int | None = None, *,
+                  since: date | None = None, until: date | None = None,
                   factory: EngineFactory | None = None) -> list[dict]:
+    """最近打卡（可按日期闭区间过滤，⑥-5 巩固按周取数）。"""
     with session_scope(factory=factory) as s:
         q = select(Checkin).where(Checkin.user_id == user_id)
+        if since is not None:
+            q = q.where(Checkin.checkin_date >= since)
+        if until is not None:
+            q = q.where(Checkin.checkin_date <= until)
         q = q.order_by(Checkin.checkin_date.desc())
         if days:
             q = q.limit(days)
@@ -886,19 +898,39 @@ def list_user_sessions(user_id: int,
 
 def add_memory_entry(user_id: int, kind: str, content: str,
                      source: str = "agent", confidence: float = 1.0,
-                     factory: EngineFactory | None = None) -> int:
+                     factory: EngineFactory | None = None, *,
+                     dedupe_key: str | None = None) -> int:
+    """新增一条长期记忆。
+
+    ⑥-5：`dedupe_key` 为巩固任务幂等键（如 weekly:2026-W49）。非空时
+    由部分唯一索引 `uq_memory_user_dedupe` 收口，重复写入抛 ConflictError
+    （调用方按"已存在即成功"处理，不更新旧周报）。
+    """
     if kind not in VALID_MEMORY_KINDS:
         raise DomainError(
             f"记忆类型必须是 {VALID_MEMORY_KINDS} 之一，实际: {kind!r}")
     if source not in VALID_MEMORY_SOURCES:
         raise DomainError(
             f"记忆来源必须是 {VALID_MEMORY_SOURCES} 之一，实际: {source!r}")
-    with session_scope(factory=factory) as s:
-        row = MemoryEntry(user_id=user_id, kind=kind, content=content,
-                          source=source, confidence=confidence)
-        s.add(row)
-        s.flush()
-        return row.id
+    if dedupe_key is not None:
+        if not isinstance(dedupe_key, str) or not dedupe_key.strip():
+            raise DomainError("dedupe_key 必须是非空字符串")
+        dedupe_key = dedupe_key.strip()
+        if len(dedupe_key) > 64:
+            raise DomainError("dedupe_key 长度不得超过 64")
+    try:
+        with session_scope(factory=factory) as s:
+            row = MemoryEntry(user_id=user_id, kind=kind, content=content,
+                              source=source, confidence=confidence,
+                              dedupe_key=dedupe_key)
+            s.add(row)
+            s.flush()
+            return row.id
+    except IntegrityError as e:
+        if dedupe_key is not None and _is_unique_conflict(e):
+            raise ConflictError(
+                f"该记忆幂等键已存在（dedupe_key={dedupe_key}）") from e
+        raise  # R-1A-01：非唯一完整性错误原样上抛，不吞
 
 
 def find_active_memory_by_content(user_id: int, kind: str, content: str,
@@ -952,6 +984,7 @@ def list_memory_entries(user_id: int, kind: str | None = None,
                  "source": r.source, "confidence": r.confidence,
                  "superseded_by": r.superseded_by,
                  "deleted_at": r.deleted_at, "deleted_by": r.deleted_by,
+                 "dedupe_key": r.dedupe_key,
                  "updated_at": r.updated_at} for r in rows]
 
 
@@ -1443,13 +1476,21 @@ def list_all_plans(user_id: int,
                 for r in rows]
 
 
-def _list_workout_logs(user_id: int,
-                       factory: EngineFactory | None = None) -> list[dict]:
+def list_workout_logs(user_id: int, *, since: date | None = None,
+                      until: date | None = None,
+                      factory: EngineFactory | None = None) -> list[dict]:
+    """该用户全部训练日志（按 session_date, id 升序；⑥-5 支持日期区间）。
+
+    导出与巩固共用同一查询口径，避免两处漂移。
+    """
     with session_scope(factory=factory) as s:
-        rows = s.execute(
-            select(WorkoutLog).where(WorkoutLog.user_id == user_id)
-            .order_by(WorkoutLog.session_date, WorkoutLog.id)
-        ).scalars().all()
+        q = select(WorkoutLog).where(WorkoutLog.user_id == user_id)
+        if since is not None:
+            q = q.where(WorkoutLog.session_date >= since)
+        if until is not None:
+            q = q.where(WorkoutLog.session_date <= until)
+        rows = s.execute(q.order_by(WorkoutLog.session_date,
+                                    WorkoutLog.id)).scalars().all()
         return [{"session_date": r.session_date,
                  "exercise_name": r.exercise_name,
                  "exercise_id": r.exercise_id, "slot_id": r.slot_id,
@@ -1495,7 +1536,7 @@ def export_user_data(user_id: int,
         "profile_history": list_profile_history(user_id, factory=factory),
         "body_records": list_body_records(user_id, factory=factory),
         "plans": list_all_plans(user_id, factory),
-        "workout_logs": _list_workout_logs(user_id, factory),
+        "workout_logs": list_workout_logs(user_id, factory=factory),
         "checkins": list_checkins(user_id, factory=factory),
         "sessions": sessions,
         "messages": [
