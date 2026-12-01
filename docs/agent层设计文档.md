@@ -1,12 +1,17 @@
-# Agent 层设计文档（v1.1）
+# Agent 层设计文档（v1.2）
 
-> 版本：v1.1　日期：2026-11-16　状态：2B 实施后修订（原 v1.0 草案经发起人确认的原则保留）
-> 上位文档：《需求分析报告 v2.0》第 5 章、《阶段 1 复审结论与整改方案 v1.3.1》
+> 版本：v1.2　日期：2026-12-01　状态：⑥ 批 0 设计定稿（待发起人确认）
+> 上位文档：《需求分析报告 v2.2》第 5 章、《阶段 1 复审结论与整改方案 v1.3.1》
+> 关联文档：《知识检索设计文档》《存储与记忆模块设计文档 v1.1》
 > 设计原则：**LLMPort 协议 + 确定性编排、三层解耦、全流程可测试**
 > v1.1 变更：技术选型由 LangChain `create_agent` 改为自研编排 + LLMPort
 > 协议（决策 Z1，见整改方案 §7 实施计划）；模块清单/采集字段数/阶段
 > 编号/依赖清单对齐 1A–2B 已交付实现；去除 `InMemoryStore`、适配器、
 > `run_cli` 等未采用设计。
+> v1.2 变更（⑥ 改造）：RAG 组件下沉到 `rag/` 五端口（读取/分块/增强/向量化/索引），
+> Agent 只注入 `Retriever` 与 `Embedder`；新增 `agent/context.py`（上下文预算）；
+> 知识检索接入 chat/plan（引用校验、守卫数字集扩展）；依赖口径改为
+> 「不引独立向量数据库，BM25 + embo-01 混合」，已知限制同步更新。
 
 ---
 
@@ -25,9 +30,10 @@
 
 | 项目 | 选型 | 理由 |
 |---|---|---|
-| Agent 编排 | **自研确定性编排**（`agent/orchestrator.py`，采集→红线→计算→生成→校验） | 计划 JSON 由确定性代码生成（Z2），LLM 只写文案；状态机保证不漏问不多问 |
+| Agent 编排 | **自研确定性编排**（`agent/orchestrator.py`，采集→红线→计算→检索→生成→校验） | 计划 JSON 由确定性代码生成（Z2），LLM 只写文案；状态机保证不漏问不多问 |
 | 模型接入 | **LLMPort 协议**（`agent/llm.py` 的 `Protocol`；测试基座 `ScriptedLLM`） | 厂商无关；不引入 langchain 重依赖（Z1）；真实 OpenAI 兼容客户端留联调批实现同一端口 |
 | 对话记忆 | **storage 层落盘**（`conversation_sessions`/`messages`/`memory_entries`） | v1.0 的 `InMemoryStore` 未采用——进程重启即失与数据权利要求冲突，直接落库 |
+| 向量化 | **EmbedderPort 协议**（`rag/embedders/`；生产 MiniMax `embo-01`，测试 `FakeEmbedder`） | 混合检索需要；嵌入失败降级 BM25、不阻断回答（Z7） |
 | 对外接口 | **FastAPI + SSE**（`api/routes/chat.py`，事件流见 §4.6） | 需求报告 §5.1a 确认的前后端分离形态；无 `run_cli` |
 | 依赖管理 | `requirements.txt` | 见 §8 |
 
@@ -42,12 +48,15 @@ agent/
 ├── intake.py         # 采集状态机：19 个必填字段按序采集（确定性控制）
 ├── safety.py         # 红线评估 + 落库（safety_assessments）+ SafetyGateError 硬门禁
 ├── plan_builder.py   # 确定性计划 JSON 生成 + 写入口统一校验（R-2A-10/14）
-├── guard.py          # 输出校验：数字可溯（±0.51 容差）+ 免责声明必附
-└── orchestrator.py   # FitnessAgent：采集→红线→计算→生成→校验 编排
+├── guard.py          # 输出校验：数字可溯（±0.51 容差）+ 免责声明必附 + 引用校验
+├── context.py        # 上下文预算组装（facts/plan/知识/记忆/历史）
+└── orchestrator.py   # FitnessAgent：采集→红线→计算→检索→生成→校验 编排
 ```
 
-**依赖方向检查**：`agent/*` 可以 import `tools/*`、`storage/*`（经仓储/端口）；**反向禁止**；
-`tools/*` 与 `storage/*` 互不依赖（隔离性由 `tests/test_isolation.py` 白名单收口）。
+**依赖方向检查**：`agent/*` 可以 import `tools/*`、`storage/*`、`memory/*`、
+`knowledge/*`、`rag/*`；**反向禁止**；`tools/*` 与 `storage/*` 互不依赖
+（隔离性由 `tests/test_isolation.py` 白名单收口）。读取/分块/向量化组件全部在
+`rag/`，Agent 只注入 `Retriever` 与 `Embedder`，不感知文件格式。
 
 ## 4. 各模块接口设计
 
@@ -59,7 +68,7 @@ class LLMPort(Protocol):
                        *, context: dict | None = None) -> str: ...
 ```
 
-`context` 承载本轮只读上下文（facts / plan / 记忆命中），与可编辑的
+`context` 承载本轮只读上下文（facts / plan / 记忆命中 / 知识块），与可编辑的
 `messages` 分离——LLM 可引用其中数字但不得改写历史。
 
 class ScriptedLLM:
@@ -136,6 +145,23 @@ generator，按序产出 `events.py` 判别联合事件（SSE 直出）：
 **纪律**：`user_id` 等身份字段由编排器内部注入工具调用，绝不来自用户
 输入（注入防御，`tests/test_agent.py` 覆盖）。
 
+### 4.7 rag / context.py —— 检索与预算（v1.2 新增）
+
+- RAG 组件在顶层 `rag/` 包：`ReaderPort`（Markdown/PDF/图像/字幕）、
+  `ChunkerPort`（heading/page/figure/transcript）、`EnricherPort`（OCR/caption，默认关）、
+  `EmbedderPort`（MiniMax `embo-01` / Fake）、`StorePort`（内存索引）；
+  新增格式只加实现并在注册表白名单登记，在线检索与 Agent 零改动
+  （详见《知识检索设计文档》§3）；
+- `EmbedderPort` 同步协议 `embed(texts, *, kind: "db"|"query") -> list[list[float]]`；
+  生产实现走 httpx 直连 `/embeddings`（`vectors` 信封 + `base_resp` 错误映射），
+  测试实现为确定性 `FakeEmbedder`；模型与维度显式校验，不符即降级；
+- `context.assemble()`：按《存储与记忆模块设计文档》§6.6 的预算表组装系统提示
+  与消息序列——超限时优先保 facts/plan，其次知识、记忆、历史；token 估算复用
+  `rag/text.py::estimate_tokens`（确定性口径，不引 tokenizer 依赖）；
+- 编排层不持有密钥与索引：`Retriever`/`Embedder` 由 `create_app` 依配置构造后注入
+  `FitnessAgent`；知识检索经 `KnowledgeRetriever.search()`（薄门面），
+  记忆召回经 `MemoryManager.recall()`，两者共用 `rag` 的 BM25/融合实现。
+
 ## 5. 关键流程时序
 
 ```
@@ -153,9 +179,14 @@ generator，按序产出 `events.py` 判别联合事件（SSE 直出）：
 [阶段C 计算] tools/：map_goal_to_params → calc_tdee → calc_macros
    │           （数字全部来自工具）
    ▼
-[阶段D 生成] plan_builder.build_plan_json（确定性 JSON）+ LLM 仅写文案
+[阶段C2 检索] knowledge.search(text, k=4) → <knowledge> 块
+   │           （嵌入失败降级 BM25；无命中则要求明说「知识库未覆盖」）
    ▼
-[阶段E 校验] guard：数字可溯 + 免责声明 → 计划落库 / 拒答
+[阶段D 生成] plan_builder.build_plan_json（确定性 JSON）+ LLM 仅写文案
+   │           （计划材料按 exercise_id 精确取块，不参与选材）
+   ▼
+[阶段E 校验] guard：数字可溯（含知识块）+ 免责声明 + [K#] 引用完整
+   │           → 计划落库 / 拒答
 ```
 
 ## 6. 错误处理与日志
@@ -179,6 +210,10 @@ generator，按序产出 `events.py` 判别联合事件（SSE 直出）：
 | 红线专项 | blocked 档案绝无可能生成计划（断言生成分支未触发）、趋势红线 | `tests/test_agent.py`、`tests/test_2b_memory.py` |
 | 输出校验 | 数字可溯/免责声明/重写后拒答 | `tests/test_agent.py` |
 | 编排集成 | ScriptedLLM 跑通"采集→红线→生成→校验"，取消与注入防御 | `tests/test_agent.py` |
+| 知识接入 | `<knowledge>` 注入、`[K#]` 引用校验、知识数字进 allowed | `tests/test_agent.py`、`tests/test_guard_citations.py` |
+| 检索底座 | 分词/BM25/分块/RRF/评测门槛 | `tests/test_rag_contracts.py`、`tests/test_bm25.py`、`tests/test_fusion.py` |
+| 多格式摄取 | 端口契约、PDF 质量门禁、页界分块 | `tests/test_pdf_ingest.py`、`tests/test_chunking.py` |
+| 向量适配器 | 请求 wire shape、`base_resp` 错误映射、超时降级、维度校验 | `tests/test_embedding.py` |
 | 隔离白名单 | agent/storage/memory 禁 import 面（fastapi 等） | `tests/test_isolation.py` |
 
 **CI 前本地门禁**：`python -m unittest discover -s tests` 全绿 +
@@ -191,11 +226,16 @@ fastapi>=0.163,<1.0       # HTTP API（资源集 + auth + SSE）
 uvicorn[standard]>=0.54   # ASGI 服务器
 PyJWT>=2.10,<3.0         # access/refresh 令牌
 argon2-cffi>=23.1        # Argon2id 口令散列
-httpx>=0.28              # TestClient
+httpx>=0.28              # TestClient + 嵌入调用
+pypdf>=7,<8              # 仅 PDF 摄取脚本（离线），不进入运行时 import 面
 ```
 
-不引入（Z1）：langchain 全家族、向量数据库（召回用 CJK bigram + 英文词
-关键词匹配 + 置信阈值，`memory/manager.py`）。
+不引入（Z1/Z7）：langchain 全家族、独立向量数据库（pgvector / sqlite-vec /
+Chroma 等）。召回采用 **BM25 + MiniMax `embo-01` 向量混合**（RRF 融合）：
+向量以 BLOB 存现有库、以缓存文件存知识索引，余弦在进程内计算；
+嵌入失败自动降级为纯 BM25（见《知识检索设计文档》）。
+读取/分块/增强/向量化/索引均在 `rag/` 五端口内，新增 PDF/图像/音视频只扩展
+Reader/Chunker/Enricher，在线检索与 Agent 层零改动。
 
 ## 9. 配置（环境变量）
 
@@ -204,6 +244,10 @@ JWT_SECRET=...            # 生产必需；开发缺省 dev-only 值
 APP_ENV=production        # 生产态：secure Cookie、缺 JWT_SECRET 即拒启动
 CORS_ORIGINS=https://...  # 逗号分隔白名单
 DATABASE_URL=postgresql+psycopg://<app 角色>:...@.../...   # 应用角色须非 owner（RLS 生效前提）
+EMBEDDING_ENABLED=1       # 向量路开关；0 = 纯 BM25
+EMBEDDING_MODEL=embo-01   # MiniMax 嵌入模型（1536 维）
+EMBEDDING_BASE_URL=https://api.minimaxi.com/v1
+EMBEDDING_API_KEY=...     # 与 AGENT_API_KEY 同源；缺省时向量路自动关闭
 ```
 
 `.env` 本身在 .gitignore，禁止入库。
@@ -214,16 +258,20 @@ DATABASE_URL=postgresql+psycopg://<app 角色>:...@.../...   # 应用角色须�
 |---|---|---|
 | 1A–1G | tools/ 目录、存储地基、隔离与迁移测试 | v0.5 |
 | 2A | 领域契约包/RLS/筛查/计划契约/D11 时区 | v0.6.0-rc |
-| 2B | agent/ 编排 + api/ 资源集 + 记忆墓碑/上下文窗口 + 文档治理 | v0.6.0（本版） |
+| 2B | agent/ 编排 + api/ 资源集 + 记忆墓碑/上下文窗口 + 文档治理 | v0.6.0 |
+| ⑥-1~⑥-7 | 检索地基、知识 RAG、记忆混合召回、情景巩固、PDF 书籍（可提前）/多模态（按需），见存储与记忆设计文档 §11 | 待交付 |
 
 ## 11. 已知限制（MVP 接受，后续迭代）
 
-1. 召回为关键词匹配（bigram + 词切分），无向量检索；
+1. 召回为 BM25 + `embo-01` 向量混合（RRF）；无 cross-encoder 重排；
+   嵌入不可用时降级 BM25；知识库仅 15 条，覆盖有限；
+2. PDF 书籍靠「文本层 + 章节 + 图注」入索引（图注关联不需要 OCR）；独立图片/
+   音视频靠 caption/字幕投影；未实现跨模态向量；无文本投影的素材不入索引；
 2. 计划生成模板为确定性选材，自适应 periodization 待打卡数据积累；
 3. `ScriptedLLM` 为离线兜底，真实 LLM 客户端联调批接入；
 4. 限流为进程内滑动窗口，多进程部署须换共享存储（接口不变）。
 
 ---
 
-*v1.1 由 2B 批次按整改方案 B2-9 修订，实现即文档；后续漂移以
+*v1.2 由 ⑥ 批 0 修订（检索与预算），实现按批次跟进；后续漂移以
 `scripts/lint_docs.py` + 审查流程收口。*
