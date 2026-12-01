@@ -10,12 +10,14 @@
     python -m unittest tests.test_isolation -v
 """
 
+import ast
 import inspect
 import os
 import sys
 import tempfile
 import unittest
 from datetime import date, timedelta
+from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # 支持单模块运行（R-1A-15）
@@ -139,6 +141,57 @@ class TestFullDataIsolation(IsolationTestBase):
         repo.upsert_checkin(self.bob, d, False, False)
         alice_checkin = repo.list_checkins(self.alice)[0]
         self.assertTrue(alice_checkin["workout_done"])  # Alice 数据原样
+
+
+class TestRagDependencyWhitelist(unittest.TestCase):
+    """R-⑥0-09：`rag/` 是纯 Python 核心，依赖面必须是白名单。
+
+    - 只允许标准库与 `rag` 自身；
+    - `httpx` 只允许出现在 `rag/embedders/`；
+    - 禁止 import `storage/`、`agent/`、`api/`、`knowledge/`、`memory/`；
+    - `memory/`、`knowledge/` 依赖 `rag/` 是允许方向（不在本用例断言）。
+    """
+
+    RAG_DIR = Path(__file__).resolve().parent.parent / "rag"
+    FORBIDDEN = {"storage", "agent", "api", "knowledge", "memory"}
+
+    def _imports(self):
+        for path in sorted(self.RAG_DIR.rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        yield path, alias.name.split(".")[0]
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level:
+                        continue
+                    if node.module:
+                        yield path, node.module.split(".")[0]
+
+    def test_only_stdlib_and_rag(self):
+        allowed = set(sys.stdlib_module_names) | {"rag", "httpx"}
+        offenders = [
+            f"{path.relative_to(self.RAG_DIR)} -> {name}"
+            for path, name in self._imports()
+            if name not in allowed
+        ]
+        self.assertEqual(offenders, [], f"rag 出现白名单外依赖：{offenders}")
+
+    def test_forbidden_layers_absent(self):
+        offenders = [
+            f"{path.relative_to(self.RAG_DIR)} -> {name}"
+            for path, name in self._imports()
+            if name in self.FORBIDDEN
+        ]
+        self.assertEqual(offenders, [], f"rag 反向依赖上层包：{offenders}")
+
+    def test_httpx_only_in_embedders(self):
+        offenders = [
+            str(path.relative_to(self.RAG_DIR))
+            for path, name in self._imports()
+            if name == "httpx" and "embedders" not in path.parts
+        ]
+        self.assertEqual(offenders, [], f"httpx 只允许在 embedders：{offenders}")
 
 
 if __name__ == "__main__":
