@@ -44,8 +44,10 @@ from agent.llm import (
 )
 from agent.prompts import (
     CANONICAL_DISCLAIMER, CANDIDATE_EXTRACTION_SYSTEM, CHAT_SYSTEM,
-    MEMORY_BLOCK_NOTE, PLAN_SYSTEM, REWRITE_SUFFIX,
+    KNOWLEDGE_BLOCK_NOTE, MEMORY_BLOCK_NOTE, PLAN_SYSTEM, REWRITE_SUFFIX,
 )
+from rag.ports import Filters
+from rag.text import estimate_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -63,13 +65,16 @@ class FitnessAgent:
     def __init__(self, llm: LLMPort, *,
                  factory: EngineFactory | None = None,
                  token_budget: int = CONTEXT_TOKEN_BUDGET_DEFAULT,
-                 extract_memory_candidates: bool = False) -> None:
+                 extract_memory_candidates: bool = False,
+                 retriever=None) -> None:
         self._llm = llm
         self._factory = factory
         self._token_budget = token_budget
         # ④ 记忆写入 B：候选提取开关——关闭时 _chat 完全不触发提取
         # （不额外消耗 LLM 响应），测试默认关、生产经 ApiSettings 开启
         self._extract_candidates = extract_memory_candidates
+        # ⑥-3：知识检索门面（create_app 注入；None 时纯本地规则回答）
+        self._retriever = retriever
         self._memory = MemoryManager(factory=factory)  # R-2B-18 注入贯通
         self._intakes: dict[tuple[int, int], IntakeStateMachine] = {}
         self._cancelled: set[tuple[int, int]] = set()
@@ -337,10 +342,135 @@ class FitnessAgent:
         return events, {"bmi": bmi, "tdee": asdict(tdee),
                         "macros": asdict(macros), "params": params}
 
+    # ------------------------------------------------------------------
+    # ⑥-3 知识检索接入
+    # ------------------------------------------------------------------
+
+    _CHAT_KNOWLEDGE_K = 4
+    _PLAN_KNOWLEDGE_MAX = 6
+    _PLAN_KNOWLEDGE_PER_EXERCISE = 2
+    _PLAN_KNOWLEDGE_TOKEN_BUDGET = 1200
+    _PLAN_HEADING_PRIORITY = ("动作要领", "常见错误", "安全提示")
+
+    async def _search_knowledge(self, text: str) -> list:
+        if self._retriever is None:
+            return []
+        try:
+            return await self._run(self._retriever.search, text,
+                                   k=self._CHAT_KNOWLEDGE_K)
+        except Exception as exc:  # noqa: BLE001——检索失败不阻断回答
+            logger.warning("知识检索失败，按未覆盖处理：%s", exc)
+            return []
+
+    async def _plan_knowledge(self, plan_json: dict) -> list:
+        """按计划选中的 exercise_id 精确取块（§8.2，不走语义检索）。"""
+        if self._retriever is None:
+            return []
+        chunks: list = []
+        for exercise_id in self._plan_exercise_ids(plan_json):
+            if len(chunks) >= self._PLAN_KNOWLEDGE_MAX:
+                break
+            try:
+                candidates = await self._run(
+                    self._retriever.chunks_for, Filters(exercise_id=exercise_id))
+                if not candidates:
+                    candidates = await self._run(
+                        self._retriever.chunks_for, Filters(entry_id=exercise_id))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("计划知识取材失败 exercise_id=%s：%s",
+                               exercise_id, exc)
+                continue
+            chunks.extend(self._pick_plan_chunks(candidates))
+        return self._cap_plan_knowledge(chunks)
+
+    @classmethod
+    def _cap_plan_knowledge(cls, chunks: list) -> list:
+        """§8.2：最多 6 块、1200 token；超限停止（不截断、不跳块）。"""
+        selected: list = []
+        used = 0
+        for chunk in chunks:
+            if len(selected) >= cls._PLAN_KNOWLEDGE_MAX:
+                break
+            tokens = estimate_tokens(chunk.text)
+            if selected and used + tokens > cls._PLAN_KNOWLEDGE_TOKEN_BUDGET:
+                break
+            selected.append(chunk)
+            used += tokens
+        return selected
+
+    @staticmethod
+    def _plan_exercise_ids(plan_json) -> list[str]:
+        found: list[str] = []
+
+        def walk(node) -> None:
+            if isinstance(node, dict):
+                value = node.get("exercise_id")
+                if isinstance(value, str) and value and value not in found:
+                    found.append(value)
+                for item in node.values():
+                    walk(item)
+            elif isinstance(node, (list, tuple)):
+                for item in node:
+                    walk(item)
+
+        walk(plan_json)
+        return found
+
+    @classmethod
+    def _pick_plan_chunks(cls, chunks: list) -> list:
+        """每个动作优先「动作要领/常见错误/安全提示」，最多 2 块。"""
+        selected: list = []
+        for heading in cls._PLAN_HEADING_PRIORITY:
+            for chunk in chunks:
+                if chunk in selected:
+                    continue
+                path = f"{chunk.heading_path} {chunk.locator.get('heading', '')}"
+                if heading in path:
+                    selected.append(chunk)
+                    break
+            if len(selected) >= cls._PLAN_KNOWLEDGE_PER_EXERCISE:
+                break
+        if not selected and chunks:
+            selected.append(chunks[0])
+        return selected[:cls._PLAN_KNOWLEDGE_PER_EXERCISE]
+
+    @staticmethod
+    def _format_knowledge(chunks: list) -> tuple[str, list[dict], list[dict]]:
+        block_lines: list[str] = []
+        citations: list[dict] = []
+        items: list[dict] = []
+        for index, chunk in enumerate(chunks, start=1):
+            key = f"K{index}"
+            heading = chunk.heading_path or str(chunk.locator.get("heading", ""))
+            block_lines.append(
+                f"[{key}] {chunk.title} › {heading}"
+                f"（id: {chunk.chunk_id}，来源：{chunk.source}）\n{chunk.text}")
+            citations.append({
+                "key": key,
+                "chunk_id": chunk.chunk_id,
+                "title": chunk.title,
+                "source": chunk.source,
+                "locator": dict(chunk.locator),
+                "cited": False,
+            })
+            items.append({"key": key, "chunk_id": chunk.chunk_id,
+                          "title": chunk.title, "heading": heading,
+                          "text": chunk.text})
+        return "\n\n".join(block_lines), citations, items
+
+    @staticmethod
+    def _mark_citations(text: str, citations: list[dict]) -> list[dict]:
+        used = set(guard.extract_citations(text))
+        for item in citations:
+            item["cited"] = item["key"] in used
+        return citations
+
     async def _generate_with_guard(self, system: str, user_content: str,
                                    context: dict,
                                    allowed: set[float],
-                                   trace_id: str) -> tuple[str | None, str]:
+                                   trace_id: str,
+                                   *, allowed_citations: set[str] | None = None
+                                   ) -> tuple[str | None, str]:
         """生成 + 校验 + 至多重写一次。返回 (text|None, failure_msg)。
 
         text=None 表示两次均未通过（调用方输出拒答引导）。
@@ -352,7 +482,8 @@ class FitnessAgent:
         # 声明——缺标记属文案遗漏而非内容违规，确定性代码直接补齐
         # （合规由代码收口，与 Z 架构一致），不构成重写/拒答理由；
         # 免责声明被反向声明否定不属于本分支，仍为硬失败。
-        failures = guard.validate_output(draft, allowed)
+        failures = guard.validate_output(
+            draft, allowed, allowed_citations=allowed_citations)
         hard = [f for f in failures if not f.startswith("缺少免责声明")]
         if not hard:
             if failures:
@@ -362,7 +493,8 @@ class FitnessAgent:
                    + REWRITE_SUFFIX.format(reasons="；".join(hard)))
         draft2 = await self._llm.complete(
             system, [{"role": "user", "content": rewrite}], context=context)
-        failures2 = guard.validate_output(draft2, allowed)
+        failures2 = guard.validate_output(
+            draft2, allowed, allowed_citations=allowed_citations)
         hard2 = [f for f in failures2
                  if not f.startswith("缺少免责声明")]
         if not hard2:
@@ -402,14 +534,23 @@ class FitnessAgent:
             user_id, plan_json, factory=self._factory)
         self._check_cancelled(key)
 
+        knowledge_chunks = await self._plan_knowledge(plan_json)
+        knowledge_text, citations, knowledge_items = self._format_knowledge(
+            knowledge_chunks)
+        system = PLAN_SYSTEM
+        if knowledge_text:
+            system += ("\n\n" + KNOWLEDGE_BLOCK_NOTE
+                       + "\n<knowledge>\n" + knowledge_text + "\n</knowledge>")
         context = {"facts": facts, "plan": plan_json,
                    "cautions": assessed["cautions"],
+                   "knowledge": knowledge_items,
                    "progress_note": "训练计划已由确定性代码生成，"
                                     "请将其整理为易读文案"}
         allowed = guard.collect_allowed_numbers(
-            {"facts": facts, "plan": plan_json})
+            {"facts": facts, "plan": plan_json, "knowledge": knowledge_items})
         draft, failure = await self._generate_with_guard(
-            PLAN_SYSTEM, text, context, allowed, trace_id)
+            system, text, context, allowed, trace_id,
+            allowed_citations={item["key"] for item in citations})
         if draft is None:
             out = _REFUSAL_GUIDE + f"（输出校验未通过：{failure}）"
             logger.warning("计划文案校验失败 trace=%s failure=%s",
@@ -432,8 +573,10 @@ class FitnessAgent:
         yield TokenEvent(token=draft)
         await self._run(repo.append_message, session_id, user_id,
                         "assistant", draft, factory=self._factory)
+        self._mark_citations(draft, citations)
         yield DoneEvent(finish_reason="plan", text=draft,
-                        trace_id=trace_id, usage=self._llm_usage())
+                        trace_id=trace_id, usage=self._llm_usage(),
+                        citations=citations)
 
     async def _chat(self, user_id, session_id, text, facts, plan,
                     trace_id, key):
@@ -454,14 +597,22 @@ class FitnessAgent:
         if memory_lines:
             system += ("\n\n" + MEMORY_BLOCK_NOTE + "\n<memory>\n"
                        + memory_lines + "\n</memory>")
+        knowledge_hits = await self._search_knowledge(text)
+        knowledge_text, citations, knowledge_items = self._format_knowledge(
+            [hit.chunk for hit in knowledge_hits])
+        if knowledge_text:
+            system += ("\n\n" + KNOWLEDGE_BLOCK_NOTE
+                       + "\n<knowledge>\n" + knowledge_text + "\n</knowledge>")
         context = {"facts": facts, "memory": [asdict(h) for h in hits],
-                   "plan": plan}
+                   "plan": plan, "knowledge": knowledge_items}
         self._check_cancelled(key)
         # R-2B-10：允许数字集含计划与记忆数字——聊计划引用计划内数字
-        # 不得被判无来源
+        # 不得被判无来源；⑥-3：知识块数字同样进入 allowed（§8.4.1）
         allowed = guard.collect_allowed_numbers(
             {"facts": facts, "plan": plan,
-             "memory": [asdict(h) for h in hits]})
+             "memory": [asdict(h) for h in hits],
+             "knowledge": knowledge_items})
+        allowed_citations = {item["key"] for item in citations}
         # handle_message 入口已落库本轮用户消息——history 末尾即当前消息，
         # 直接续接，不再重复追加
         messages = list(history)
@@ -469,7 +620,8 @@ class FitnessAgent:
         for attempt in range(2):
             response = await self._llm.complete(system, messages,
                                                 context=context)
-            failures = guard.validate_output(response, allowed)
+            failures = guard.validate_output(
+                response, allowed, allowed_citations=allowed_citations)
             # 与 _generate_with_guard 同口径（⑤走查实证）：缺免责声明
             # 不构成重写/拒答理由，确定性补齐；硬失败才重写一次。
             hard = [f for f in failures
@@ -508,8 +660,10 @@ class FitnessAgent:
                 user_id, session_id, text, trace_id)
         if candidates:
             yield MemoryCandidateEvent(candidates=candidates)
+        self._mark_citations(draft, citations)
         yield DoneEvent(finish_reason="chat", text=draft,
-                        trace_id=trace_id, usage=self._llm_usage())
+                        trace_id=trace_id, usage=self._llm_usage(),
+                        citations=citations)
 
     # ------------------------------------------------------------------
     # ④ 记忆写入 B：对话后候选提取（LLM 提取 → 去重 → pending 落库）

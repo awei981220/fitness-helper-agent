@@ -51,6 +51,9 @@ class DoneEvent(BaseModel):
     text: str = ""
     trace_id: str = ""
     usage: dict | None = None
+    # ⑥-3：本轮知识引用（key/chunk_id/title/source/locator/cited）；
+    # 无知识命中时为空列表，旧前端对未知字段透明。
+    citations: list[dict] = Field(default_factory=list)
 
 
 class CancelledEvent(BaseModel):

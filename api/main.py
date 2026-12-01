@@ -18,6 +18,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from agent.llm import LLMPort, build_llm_from_env
+from knowledge.retriever import KnowledgeRetriever
 from storage.engine import EngineFactory
 
 from api.config import APP_VERSION, ApiSettings, load_settings
@@ -36,8 +37,9 @@ _ALL_ROUTERS = (auth.router, profile.router, plans.router, checkins.router,
 
 def create_app(settings: ApiSettings | None = None,
                factory: EngineFactory | None = None,
-               llm: LLMPort | None = None) -> FastAPI:
-    """组装应用；settings/factory/llm 均可注入以便测试与联调。"""
+               llm: LLMPort | None = None,
+               retriever: KnowledgeRetriever | None = None) -> FastAPI:
+    """组装应用；settings/factory/llm/retriever 均可注入以便测试与联调。"""
     settings = settings or load_settings()
 
     @asynccontextmanager
@@ -65,6 +67,8 @@ def create_app(settings: ApiSettings | None = None,
     # ③.5：未注入 llm 时按环境变量装配——AGENT_API_KEY 存在 →
     # OpenAI 兼容真实适配器；缺省 ScriptedLLM 离线兜底（Z1）
     app.state.llm = llm or build_llm_from_env()
+    # ⑥-3：知识检索门面（惰性建索引；测试可注入 Fake）
+    app.state.retriever = retriever or KnowledgeRetriever()
     for router in _ALL_ROUTERS:
         app.include_router(router, prefix="/api/v1")
 

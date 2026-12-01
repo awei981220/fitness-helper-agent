@@ -19,6 +19,19 @@ _NUMBER_TOLERANCE = 0.51  # 工具结果多为整数，LLM 四舍五入容忍 ±
 
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?")
 
+# ⑥-3：知识引用完整性——输出 [K#] 必须命中本轮给定编号，越界/伪造硬失败。
+_CITATION_RE = re.compile(r"\[K(\d+)\]")
+
+
+def extract_citations(text: str) -> list[str]:
+    """返回文本中出现的引用编号（去重、保持首次出现顺序），如 ``["K1"]``。"""
+    seen: list[str] = []
+    for match in _CITATION_RE.finditer(text or ""):
+        key = f"K{match.group(1)}"
+        if key not in seen:
+            seen.append(key)
+    return seen
+
 # R-2B-19：中文数字须纳入可溯校验（"十二周"/"三组"不能只检阿拉伯数字）。
 # 误报控制：裸数字字（一二两三四五六七八九）仅在紧跟常见量词时命中；
 # 含十/百/千/万的序列本身即数值，直接命中。
@@ -97,8 +110,13 @@ def extract_numbers(text: str) -> list[float]:
 
 
 def validate_output(text: str, allowed: set[float],
-                    *, require_disclaimer: bool = True) -> list[str]:
-    """返回失败原因列表（空 = 通过）。"""
+                    *, require_disclaimer: bool = True,
+                    allowed_citations: set[str] | None = None) -> list[str]:
+    """返回失败原因列表（空 = 通过）。
+
+    `allowed_citations` 非 None 时校验 `[K#]` 引用完整性：输出中的每个
+    引用编号都必须在本轮给定材料集合内，否则硬失败（重写一次 → 拒答）。
+    """
     failures: list[str] = []
     # ⑤走查实证（staging 真实 MiniMax-M3）：模型可能把全部回答放进
     # 思考块导致剥除后为空——空输出直接判失败，触发重写/拒答，
@@ -106,9 +124,13 @@ def validate_output(text: str, allowed: set[float],
     if not text.strip():
         failures.append("输出为空（模型未给出可见回答）")
         return failures
-    for value in set(extract_numbers(text)):
+    for value in set(extract_numbers(_CITATION_RE.sub("", text))):
         if not any(abs(value - ok) < _NUMBER_TOLERANCE for ok in allowed):
             failures.append(f"数字 {value:g} 无工具来源（须来自给定材料）")
+    if allowed_citations is not None:
+        for key in extract_citations(text):
+            if key not in allowed_citations:
+                failures.append(f"引用 [{key}] 无对应材料（越界或伪造）")
     if require_disclaimer:
         if DISCLAIMER_MARK not in text:
             failures.append(f"缺少免责声明（须包含「{DISCLAIMER_MARK}」）")

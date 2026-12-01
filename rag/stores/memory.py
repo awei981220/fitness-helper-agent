@@ -64,6 +64,11 @@ class InMemoryStore:
         """按构建顺序返回全部块（构建索引导出用）。"""
         return list(self._chunks.values())
 
+    def filtered(self, filters: Filters) -> list[Chunk]:
+        """按过滤条件返回块（⑥-3 计划按 exercise_id 精确取材）。"""
+        return [chunk for chunk in self._chunks.values()
+                if self._match(chunk, filters)]
+
     def lexical(self, query: str, *, k: int = DEFAULT_TOP_K,
                 filters: Filters | None = None) -> list[ScoredChunk]:
         filters = filters or Filters()
