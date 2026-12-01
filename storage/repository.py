@@ -43,7 +43,8 @@ from storage.errors import (
 )
 from storage.models import (
     BodyRecord, Checkin, ConversationSession, Exercise, MemoryCandidate,
-    MemoryEntry, Message, PasswordReset, RefreshToken, RevokedToken,
+    MemoryEmbedding, MemoryEntry, Message, PasswordReset, RefreshToken,
+    RevokedToken,
     SafetyAssessment, User, UserProfile, WorkoutLog, WorkoutPlan, _utcnow,
 )
 
@@ -189,6 +190,16 @@ def get_user_by_username(username: str,
                            password_hash=u.password_hash,
                            created_at=u.created_at,
                            deleted_at=u.deleted_at)
+
+
+def list_user_ids(factory: EngineFactory | None = None) -> list[int]:
+    """⑥-4 维护任务：全部用户 id（系统级扫描，隔离白名单登记）。
+
+    仅返回主键；调用方按需逐用户读取同意状态与记忆条目。
+    """
+    with session_scope(factory=factory) as s:
+        return [int(row[0]) for row in
+                s.execute(select(User.id).order_by(User.id)).all()]
 
 
 def get_user(user_id: int, factory: EngineFactory | None = None
@@ -975,6 +986,10 @@ def supersede_memory(user_id: int, old_entry_id: int, new_content: str,
             .values(superseded_by=new.id))
         if res.rowcount == 0:
             raise ConflictError("并发作废冲突，请重试")
+        # ⑥-4/R-⑥0-03：作废与向量清理同一事务——向量可近似还原原文，
+        # 不得以"行留痕"为由残留；新条目由懒回填按需重生成。
+        s.execute(delete(MemoryEmbedding).where(
+            MemoryEmbedding.entry_id == old_entry_id))
         return new.id
 
 
@@ -1009,6 +1024,70 @@ def delete_memory(user_id: int, entry_id: int, deleted_by: str = "user",
         row.content = ""
         row.deleted_at = _utcnow()
         row.deleted_by = deleted_by
+        # ⑥-4/R-⑥0-03：墓碑删除与向量清理同一事务。
+        s.execute(delete(MemoryEmbedding).where(
+            MemoryEmbedding.entry_id == entry_id))
+
+
+# ---------------------------------------------------------------------------
+# ⑥-4：记忆向量（user_id 由条目同源取值，不接受调用方分别传入）
+# ---------------------------------------------------------------------------
+
+def save_memory_embedding(entry_id: int, model: str, dim: int, vector: bytes,
+                          factory: EngineFactory | None = None) -> int:
+    """写入/更新一条记忆向量；仅 active（未作废/未删除）条目可写。
+
+    返回该条目所属 user_id（供调用方记日志；不信任外部传入 user_id）。
+    """
+    if not model or dim <= 0:
+        raise DomainError(f"向量模型/维度非法：model={model!r} dim={dim!r}")
+    if not isinstance(vector, (bytes, bytearray)) or len(vector) != dim * 4:
+        raise DomainError("向量必须是 float32 小端字节串（len == dim*4）")
+    with session_scope(factory=factory) as s:
+        entry = s.get(MemoryEntry, entry_id)
+        if entry is None:
+            raise NotFoundError("记忆条目不存在")
+        if entry.deleted_at is not None or entry.superseded_by is not None:
+            raise ConflictError("仅有效记忆可写入向量")
+        row = s.get(MemoryEmbedding, entry_id)
+        if row is None:
+            row = MemoryEmbedding(entry_id=entry_id, user_id=entry.user_id,
+                                  model=model, dim=dim, vector=bytes(vector))
+            s.add(row)
+        else:
+            row.user_id = entry.user_id
+            row.model = model
+            row.dim = dim
+            row.vector = bytes(vector)
+        s.flush()
+        return entry.user_id
+
+
+def get_memory_embeddings(user_id: int, entry_ids: list[int], *,
+                          model: str | None = None, dim: int | None = None,
+                          factory: EngineFactory | None = None) -> dict[int, bytes]:
+    """按 user_id + entry_id 批量取向量；model/dim 不匹配视为缺失。"""
+    ids = [int(item) for item in entry_ids]
+    if not ids:
+        return {}
+    with session_scope(factory=factory) as s:
+        q = select(MemoryEmbedding.entry_id, MemoryEmbedding.vector).where(
+            MemoryEmbedding.user_id == user_id,
+            MemoryEmbedding.entry_id.in_(ids))
+        if model is not None:
+            q = q.where(MemoryEmbedding.model == model)
+        if dim is not None:
+            q = q.where(MemoryEmbedding.dim == dim)
+        return {entry_id: bytes(vector)
+                for entry_id, vector in s.execute(q).all()}
+
+
+def delete_memory_embedding(entry_id: int,
+                            factory: EngineFactory | None = None) -> None:
+    """删除单条向量（维护任务/测试；墓碑与作废已在同事务内删除）。"""
+    with session_scope(factory=factory) as s:
+        s.execute(delete(MemoryEmbedding).where(
+            MemoryEmbedding.entry_id == entry_id))
 
 
 # ---------------------------------------------------------------------------

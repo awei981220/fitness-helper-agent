@@ -16,7 +16,7 @@ from datetime import date, datetime, timezone
 
 from sqlalchemy import (
     JSON, Boolean, CheckConstraint, Date, DateTime, Float, ForeignKey, Integer,
-    String, Text, UniqueConstraint, Index, text,
+    LargeBinary, String, Text, UniqueConstraint, Index, text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -260,6 +260,33 @@ class MemoryEntry(Base):
     # 2B/B2-4：墓碑列——删除时 content 置空、行与 superseded_by 链保留（可审计）
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime)
     deleted_by: Mapped[str | None] = mapped_column(String(16))  # user/agent/system
+
+
+class MemoryEmbedding(Base):
+    """⑥-4：记忆向量（一条 active 记忆一份当前模型向量）。
+
+    - `entry_id` 主键 + `ON DELETE CASCADE`（账号硬删/条目物理删同步清理）；
+    - `user_id` 冗余自 `memory_entries`，作为 PG RLS 隔离键；写入时由仓储
+      从条目行取值，不接受调用方分别传入；
+    - `vector` 为 float32 小端字节串，进程内解码后算余弦；可随时重建。
+    """
+    __tablename__ = "memory_embeddings"
+    __table_args__ = (
+        Index("ix_mememb_user", "user_id"),
+        CheckConstraint("dim > 0", name="ck_mememb_dim"),
+    )
+
+    entry_id: Mapped[int] = mapped_column(
+        ForeignKey("memory_entries.id", ondelete="CASCADE"),
+        primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    model: Mapped[str] = mapped_column(String(64), nullable=False)
+    dim: Mapped[int] = mapped_column(Integer, nullable=False)
+    vector: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=_utcnow, onupdate=_utcnow)
 
 
 class MemoryCandidate(Base):

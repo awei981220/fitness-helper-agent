@@ -33,6 +33,7 @@ from tools.profile import (
 )
 
 from agent import guard, plan_builder, safety
+from agent.context import assemble
 from agent.events import (
     AgentEvent, CancelledEvent, DoneEvent, ErrorEvent, MemoryCandidateEvent,
     TokenEvent, ToolResultEvent, ToolStartEvent,
@@ -66,7 +67,7 @@ class FitnessAgent:
                  factory: EngineFactory | None = None,
                  token_budget: int = CONTEXT_TOKEN_BUDGET_DEFAULT,
                  extract_memory_candidates: bool = False,
-                 retriever=None) -> None:
+                 retriever=None, embedder=None) -> None:
         self._llm = llm
         self._factory = factory
         self._token_budget = token_budget
@@ -75,7 +76,10 @@ class FitnessAgent:
         self._extract_candidates = extract_memory_candidates
         # ⑥-3：知识检索门面（create_app 注入；None 时纯本地规则回答）
         self._retriever = retriever
-        self._memory = MemoryManager(factory=factory)  # R-2B-18 注入贯通
+        # ⑥-4：记忆嵌入器（create_app 依配置构造；None 时记忆纯 BM25）
+        self._embedder = embedder
+        self._memory = MemoryManager(factory=factory,
+                                     embedder=embedder)  # R-2B-18 注入贯通
         self._intakes: dict[tuple[int, int], IntakeStateMachine] = {}
         self._cancelled: set[tuple[int, int]] = set()
         self._active: set[tuple[int, int]] = set()  # R-2B-27 在途编排 key
@@ -435,7 +439,7 @@ class FitnessAgent:
         return selected[:cls._PLAN_KNOWLEDGE_PER_EXERCISE]
 
     @staticmethod
-    def _format_knowledge(chunks: list) -> tuple[str, list[dict], list[dict]]:
+    def _format_knowledge(chunks: list) -> tuple[list[str], list[dict], list[dict]]:
         block_lines: list[str] = []
         citations: list[dict] = []
         items: list[dict] = []
@@ -456,7 +460,7 @@ class FitnessAgent:
             items.append({"key": key, "chunk_id": chunk.chunk_id,
                           "title": chunk.title, "heading": heading,
                           "text": chunk.text})
-        return "\n\n".join(block_lines), citations, items
+        return block_lines, citations, items
 
     @staticmethod
     def _mark_citations(text: str, citations: list[dict]) -> list[dict]:
@@ -535,8 +539,9 @@ class FitnessAgent:
         self._check_cancelled(key)
 
         knowledge_chunks = await self._plan_knowledge(plan_json)
-        knowledge_text, citations, knowledge_items = self._format_knowledge(
+        knowledge_blocks, citations, knowledge_items = self._format_knowledge(
             knowledge_chunks)
+        knowledge_text = "\n\n".join(knowledge_blocks)
         system = PLAN_SYSTEM
         if knowledge_text:
             system += ("\n\n" + KNOWLEDGE_BLOCK_NOTE
@@ -587,22 +592,26 @@ class FitnessAgent:
                                   token_budget=self._token_budget)
         summary = await self._run(repo.get_session_summary, session_id,
                                   user_id, factory=self._factory)
-        hits = await self._run(recall, user_id, text, top_k=5,
-                               factory=self._factory)
-        memory_lines = "\n".join(
-            f"- [{h.kind}] {h.content}（来源：{h.source}）" for h in hits)
-        system = CHAT_SYSTEM
+        hits = await self._run(self._memory.recall, user_id, text, top_k=5,
+                               allow_embeddings=self._embedder is not None)
+        memory_blocks = [
+            f"- [{h.kind}] {h.content}（来源：{h.source}）" for h in hits]
+        knowledge_hits = await self._search_knowledge(text)
+        knowledge_blocks, citations, knowledge_items = self._format_knowledge(
+            [hit.chunk for hit in knowledge_hits])
+        # ⑥-4：统一预算组装（知识 800 / 记忆 600 / 历史剩余；超限停止）；
+        # 头部余量使单块按 700 字判定，正文仍受 ≤600 字约束。
+        assembled = assemble(
+            CHAT_SYSTEM, facts=facts, plan=plan,
+            knowledge_blocks=knowledge_blocks,
+            memory_blocks=memory_blocks,
+            history=list(history), budget=self._token_budget,
+            knowledge_note=KNOWLEDGE_BLOCK_NOTE,
+            memory_note=MEMORY_BLOCK_NOTE,
+            knowledge_item_char_max=700)
+        system = assembled.system
         if summary:
             system += "\n\n[早前对话摘要] " + summary
-        if memory_lines:
-            system += ("\n\n" + MEMORY_BLOCK_NOTE + "\n<memory>\n"
-                       + memory_lines + "\n</memory>")
-        knowledge_hits = await self._search_knowledge(text)
-        knowledge_text, citations, knowledge_items = self._format_knowledge(
-            [hit.chunk for hit in knowledge_hits])
-        if knowledge_text:
-            system += ("\n\n" + KNOWLEDGE_BLOCK_NOTE
-                       + "\n<knowledge>\n" + knowledge_text + "\n</knowledge>")
         context = {"facts": facts, "memory": [asdict(h) for h in hits],
                    "plan": plan, "knowledge": knowledge_items}
         self._check_cancelled(key)
@@ -614,8 +623,8 @@ class FitnessAgent:
              "knowledge": knowledge_items})
         allowed_citations = {item["key"] for item in citations}
         # handle_message 入口已落库本轮用户消息——history 末尾即当前消息，
-        # 直接续接，不再重复追加
-        messages = list(history)
+        # 直接续接，不再重复追加；预算裁剪由 assemble 统一执行。
+        messages = assembled.messages
         draft = failure = None
         for attempt in range(2):
             response = await self._llm.complete(system, messages,

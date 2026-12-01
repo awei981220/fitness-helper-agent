@@ -73,6 +73,11 @@ _NO_USER_ID_WHITELIST = {
     # R-M2-08：已决记忆候选到期清理——系统级按时间扫描（与
     # archive_stale_sessions 同类），pending 永不清理
     "purge_decided_memory_candidates",
+    # ⑥-4/R-⑥0-02：向量表 user_id 必须从 memory_entries 行同源取值，
+    # 不接受调用方分别传入；删除为维护/事务内清理（调用方已校验归属）
+    "save_memory_embedding", "delete_memory_embedding",
+    # ⑥-4：维护回填按用户扫描（系统级，与 purge_* 同类）
+    "list_user_ids",
 }
 
 

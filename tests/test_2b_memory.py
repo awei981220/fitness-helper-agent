@@ -201,7 +201,9 @@ class TestRecallBigram(Test2BBase):
         hits = self.mgr.recall(uid, "左膝 旧伤")
         self.assertEqual(len(hits), 1)
         self.assertEqual(hits[0].content, "用户左膝有旧伤，深蹲需替换")
-        self.assertGreaterEqual(hits[0].score, 1.0)
+        # ⑥-4：score 改为 RRF 融合分（<1），词面命中看 components["bm25"]
+        self.assertGreater(hits[0].components["bm25"], 0)
+        self.assertIn("rrf", hits[0].components)
 
     def test_confidence_below_threshold_not_recalled(self):
         uid = self.make_user()

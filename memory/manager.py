@@ -28,14 +28,21 @@ memory/manager.py —— 记忆管理器（四层记忆的统一入口）
 
 from __future__ import annotations
 
-import re
+import logging
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 from storage import repository as repo
 from storage.engine import EngineFactory, get_database_url
+from memory.embeddings import MemoryEmbeddings
 from memory.snapshot import UserSnapshot
+from rag.bm25 import BM25Index
+from rag.errors import EmbeddingError
+from rag.fusion import cosine, rrf
+
+logger = logging.getLogger(__name__)
 
 SNAPSHOT_TTL_SECONDS = 5
 SNAPSHOT_CACHE_MAX_ENTRIES = 256
@@ -50,9 +57,12 @@ SNAPSHOT_CACHE_MAX_ENTRIES = 256
 _SNAPSHOT_CACHE: OrderedDict[tuple[str, int, int],
                               tuple[float, UserSnapshot]] = OrderedDict()
 
-# 2B/B2-6：召回置信阈值（0.5 起）与 top_k 上限
+# 2B/B2-6：召回置信阈值（0.5 起）与 top_k 上限；⑥-4 增混合检索参数
 RECALL_CONFIDENCE_THRESHOLD = 0.5
 RECALL_TOP_K_MAX = 20
+RECALL_CANDIDATE_K = 50
+RECALL_VECTOR_MIN_COSINE = 0.30
+RECENCY_HALF_LIFE_DAYS = 90
 # 2B/B2-6：上下文 token 预算（估算口径见 _estimate_tokens）
 CONTEXT_TOKEN_BUDGET_DEFAULT = 4000
 
@@ -65,62 +75,117 @@ class MemoryHit:
     source: str
     score: float
     confidence: float = 1.0  # 2B/B2-6：随 hit 透出条目置信度
+    components: dict = field(default_factory=dict)  # ⑥-4：bm25/vector/rrf/recency 分项
 
 
-def _query_ngrams(text: str) -> list[str]:
-    """2B/B2-6：查询侧 n-gram——CJK 取字 bigram（单字取其本身），
-    英文/数字取词（小写）。bigram 比单字命中更抗噪声。"""
-    lowered = text.lower()
-    grams: list[str] = []
-    grams.extend(re.findall(r"[a-z0-9]+", lowered))
-    cjk_chars = re.findall(r"[\u4e00-\u9fff]", lowered)
-    if len(cjk_chars) == 1:
-        grams.extend(cjk_chars)
-    else:
-        grams.extend("".join(pair) for pair in zip(cjk_chars, cjk_chars[1:]))
-    return [g for g in grams if g.strip()]
+def _recency(updated_at) -> float:
+    """半衰期 90 天的时效乘子；无时间戳按 0 处理。"""
+    if updated_at is None:
+        return 0.0
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    age_days = max(0.0, (now - updated_at).total_seconds() / 86400.0)
+    return 0.5 ** (age_days / RECENCY_HALF_LIFE_DAYS)
 
 
-def recall(user_id: int, query: str, top_k: int = 5,
-           factory=None) -> list[MemoryHit]:
-    """长期记忆检索（2B/B2-6：bigram + 置信过滤 + 去重 + top_k 上限）。
+def recall(user_id: int, query: str, top_k: int = 5, factory=None, *,
+           embedder=None, embeddings: MemoryEmbeddings | None = None,
+           allow_embeddings: bool = False) -> list[MemoryHit]:
+    """长期记忆混合召回（⑥-4：BM25 + 向量，RRF 融合）。
 
-    无命中返回空列表（Agent 须明说未覆盖，不编造）；低置信条目
-    （confidence < RECALL_CONFIDENCE_THRESHOLD）不参与召回。
+    - 打分前过滤 `confidence < 0.5` 的条目（与知识侧口径一致）；
+    - 两路各取 top 50；RRF `Σ 1/(60+rank)`；同分按 entry_id 升序；
+    - 重排乘子 `(0.7+0.3·recency) × (0.8+0.2·confidence)`；
+    - 准入：BM25 > 0 或 余弦 ≥ 0.30；纯 BM25 降级等价于「至少一个词命中」；
+    - `allow_embeddings=False`（默认）时只走 BM25——同意门禁由调用方判定。
     """
     if (isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1):
         raise ValueError(f"top_k 必须是正整数，实际: {top_k!r}")
     top_k = min(top_k, RECALL_TOP_K_MAX)
-    grams = _query_ngrams(query)
-    if not grams:
+    entries = [
+        entry for entry in repo.list_memory_entries(user_id, factory=factory)
+        if entry["confidence"] >= RECALL_CONFIDENCE_THRESHOLD
+    ]
+    if not entries:
         return []
-    entries = repo.list_memory_entries(user_id, factory=factory)
-    # 默认排除作废与墓碑
-    hits: list[MemoryHit] = []
-    seen_contents: set[str] = set()  # 内容去重（B2-6 item 5）
-    for e in entries:
-        if e["confidence"] < RECALL_CONFIDENCE_THRESHOLD:
+    by_id = {int(entry["id"]): entry for entry in entries}
+    bm25 = BM25Index([
+        (str(entry["id"]), {"text": entry["content"]}) for entry in entries
+    ])
+    lexical = bm25.search(query, k=RECALL_CANDIDATE_K)
+    bm25_scores = {int(key): score for key, score in lexical}
+    bm25_rank = {int(key): rank for rank, (key, _) in enumerate(lexical, 1)}
+    vector_scores: dict[int, float] = {}
+    vector_rank: dict[int, int] = {}
+    mode = "bm25"
+
+    if embedder is not None and allow_embeddings:
+        service = embeddings or MemoryEmbeddings(embedder)
+        try:
+            service.ensure(user_id, entries, factory=factory)
+            vectors = service.vectors(
+                user_id, list(by_id), factory=factory)
+            query_vec = embedder.embed([query], kind="query")[0]
+            ranked = sorted(
+                ((entry_id, cosine(query_vec, vec))
+                 for entry_id, vec in vectors.items()),
+                key=lambda item: (-item[1], item[0]))[:RECALL_CANDIDATE_K]
+            vector_scores = dict(ranked)
+            vector_rank = {entry_id: rank
+                           for rank, (entry_id, _) in enumerate(ranked, 1)}
+            mode = "hybrid" if ranked else "bm25"
+        except EmbeddingError as exc:
+            logger.warning("记忆嵌入失败，降级纯 BM25：%s", exc)
+        except Exception as exc:  # noqa: BLE001——召回失败不阻断回答
+            logger.warning("记忆向量路异常，降级纯 BM25：%s", exc)
+
+    fused = rrf([
+        [str(entry_id) for entry_id in bm25_scores],
+        [str(entry_id) for entry_id in vector_rank],
+    ])
+    scored: list[tuple[float, int, dict]] = []
+    for key, rrf_score in fused.items():
+        entry_id = int(key)
+        entry = by_id[entry_id]
+        bm25_value = bm25_scores.get(entry_id, 0.0)
+        cosine_value = vector_scores.get(entry_id, 0.0)
+        if not (bm25_value > 0 or cosine_value >= RECALL_VECTOR_MIN_COSINE):
             continue
-        content_lower = e["content"].lower()
-        score = float(sum(1 for g in set(grams) if g in content_lower))
-        if score > 0 and content_lower not in seen_contents:
-            seen_contents.add(content_lower)
-            hits.append(MemoryHit(entry_id=e["id"], kind=e["kind"],
-                                  content=e["content"], source=e["source"],
-                                  score=score, confidence=e["confidence"]))
-    hits.sort(key=lambda h: (h.score, h.entry_id), reverse=True)
-    return hits[:top_k]
+        recency = _recency(entry.get("updated_at"))
+        final = (rrf_score * (0.7 + 0.3 * recency)
+                 * (0.8 + 0.2 * entry["confidence"]))
+        components = {
+            "mode": mode,
+            "bm25": bm25_value,
+            "cosine": cosine_value,
+            "bm25_rank": bm25_rank.get(entry_id),
+            "vector_rank": vector_rank.get(entry_id),
+            "rrf": rrf_score,
+            "recency": recency,
+            "confidence": entry["confidence"],
+        }
+        scored.append((final, entry_id, components))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    hits: list[MemoryHit] = []
+    seen_contents: set[str] = set()
+    for final, entry_id, components in scored:
+        entry = by_id[entry_id]
+        content_key = entry["content"].strip().lower()
+        if not content_key or content_key in seen_contents:
+            continue
+        seen_contents.add(content_key)
+        hits.append(MemoryHit(
+            entry_id=entry_id, kind=entry["kind"], content=entry["content"],
+            source=entry["source"], score=final,
+            confidence=entry["confidence"], components=components))
+        if len(hits) >= top_k:
+            break
+    return hits
 
 
 def _estimate_tokens(text: str) -> int:
-    """2B/B2-6：确定性 token 估算（不引入 tokenizer 依赖）——
-    CJK 字 ≈ 1 token，英文/数字词 ≈ 1 token，其余字符 ≈ 1/4 token。"""
-    if not text:
-        return 0
-    cjk = len(re.findall(r"[\u4e00-\u9fff]", text))
-    words = re.findall(r"[a-zA-Z0-9]+", text)
-    other = len(text) - cjk - sum(len(w) for w in words)
-    return cjk + len(words) + other // 4
+    """⑥-4：统一到 rag.text.estimate_tokens（CJK 1 字=1、ASCII 连续串=1）。"""
+    from rag.text import estimate_tokens
+    return estimate_tokens(text)
 
 
 def _trim_to_budget(messages: list[dict], budget: int) -> tuple[list[dict], int]:
@@ -144,8 +209,12 @@ def _trim_to_budget(messages: list[dict], budget: int) -> tuple[list[dict], int]
 class MemoryManager:
     """记忆分层入口。所有方法强制 user_id（延续隔离约定）。"""
 
-    def __init__(self, factory: EngineFactory | None = None) -> None:
+    def __init__(self, factory: EngineFactory | None = None,
+                 embedder=None) -> None:
         self._factory = factory  # 注入工厂贯通（R-2B-18）；None = 默认工厂
+        self._embedder = embedder
+        self._embeddings = (MemoryEmbeddings(embedder)
+                            if embedder is not None else None)
 
     # ------------------------------------------------------------------
     # 短期记忆
@@ -216,8 +285,12 @@ class MemoryManager:
         self.invalidate_snapshot(user_id)
         return entry_id
 
-    def recall(self, user_id: int, query: str, top_k: int = 5) -> list[MemoryHit]:
-        return recall(user_id, query, top_k)
+    def recall(self, user_id: int, query: str, top_k: int = 5, *,
+               allow_embeddings: bool = False) -> list[MemoryHit]:
+        return recall(user_id, query, top_k, factory=self._factory,
+                      embedder=self._embedder,
+                      embeddings=self._embeddings,
+                      allow_embeddings=allow_embeddings)
 
     def supersede(self, user_id: int, old_entry_id: int, new_content: str,
                   source: str = "agent") -> int:
