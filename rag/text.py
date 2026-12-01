@@ -15,6 +15,8 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from rag.synonyms import expand_text
+
 # CJK 统一表意文字（基本区 + 扩展 A + 兼容区）；足够覆盖当前中文语料。
 _CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 
@@ -62,6 +64,11 @@ def tokenize(text: str) -> list[str]:
             continue
         i += 1
     return tokens
+
+
+def tokenize_expanded(text: str) -> list[str]:
+    """同义词扩展后的分词（索引与查询两侧共用，见 rag/synonyms.py）。"""
+    return tokenize(expand_text(text))
 
 
 def estimate_tokens(text: str) -> int:

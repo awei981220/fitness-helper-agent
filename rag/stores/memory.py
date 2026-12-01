@@ -59,6 +59,11 @@ class InMemoryStore:
     def size(self) -> int:
         return len(self._chunks)
 
+    @property
+    def chunks(self) -> list[Chunk]:
+        """按构建顺序返回全部块（构建索引导出用）。"""
+        return list(self._chunks.values())
+
     def lexical(self, query: str, *, k: int = DEFAULT_TOP_K,
                 filters: Filters | None = None) -> list[ScoredChunk]:
         filters = filters or Filters()

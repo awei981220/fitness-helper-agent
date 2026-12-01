@@ -15,7 +15,7 @@ import math
 from collections import defaultdict
 from typing import Iterable, Mapping, Sequence
 
-from rag.text import tokenize
+from rag.text import tokenize_expanded
 
 BM25_K1 = 1.2
 BM25_B = 0.75
@@ -69,7 +69,7 @@ class BM25Index:
             weight = self._weights.get(field_name, 1.0)
             if not text:
                 continue
-            terms = tokenize(text)
+            terms = tokenize_expanded(text)
             length += weight * len(terms)
             for term in terms:
                 weighted_tf[term] = weighted_tf.get(term, 0.0) + weight
@@ -89,7 +89,7 @@ class BM25Index:
         """返回 ``[(key, score)]``，按分数降序、同分 key 升序；0 分丢弃。"""
         if k <= 0 or not self._keys:
             return []
-        query_terms = dict.fromkeys(tokenize(query))
+        query_terms = dict.fromkeys(tokenize_expanded(query))
         if not query_terms:
             return []
         allowed_set = set(allowed) if allowed is not None else None

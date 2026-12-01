@@ -13,8 +13,10 @@
 
 import hashlib
 import os
+import shutil
 import sys
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -23,6 +25,7 @@ import httpx
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from rag.cache import VectorCache
 from rag.chunkers.heading import HeadingChunker
 from rag.embedders.fake import FakeEmbedder
 from rag.embedders.minimax import MiniMaxEmbedder
@@ -61,6 +64,16 @@ class TestText(unittest.TestCase):
 
     def test_tokenize_single_cjk(self):
         self.assertEqual(tokenize("蹲"), ["蹲"])
+
+    def test_synonyms_expand(self):
+        from rag.synonyms import expand_text, synonyms_for
+        from rag.text import tokenize_expanded
+        expanded = expand_text("蛋白粉")
+        self.assertIn("乳清", expanded)
+        self.assertIn("whey", expanded)
+        self.assertEqual(expand_text("完全无关的词汇"), "完全无关的词汇")
+        self.assertIn("卧推", tokenize_expanded("bench press"))
+        self.assertIn("squat", synonyms_for("深蹲"))
 
     def test_estimate_tokens_rule(self):
         # CJK 每字 1，ASCII 连续串 1，标点/空白 0：2 + 2 = 4
@@ -246,6 +259,22 @@ class TestEmbedderAndStore(unittest.TestCase):
             store.lexical("深蹲", k=10, filters=Filters(tags=("深蹲", "不存在"))),
             [],
         )
+
+    def test_vector_cache_roundtrip_and_fill(self):
+        tmp = Path(__file__).resolve().parent / ("_tmp_cache_" + uuid.uuid4().hex)
+        tmp.mkdir()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        cache = VectorCache.for_space(tmp, "text:fake-emb-01")
+        cache.put("h1", [0.1, 0.2, 0.3, 0.4])
+        cache.save()
+        loaded = VectorCache.for_space(tmp, "text:fake-emb-01").load()
+        self.assertEqual(loaded.get("h1"), [0.1, 0.2, 0.3, 0.4])
+        embedder = FakeEmbedder(dim=4)
+        vectors = loaded.embed_missing(embedder, [("h1", "x"), ("h2", "y")])
+        self.assertEqual(len(vectors["h1"]), 4)
+        self.assertEqual(len(vectors["h2"]), 4)
+        loaded.save()
+        self.assertEqual(len(VectorCache.for_space(tmp, "text:fake-emb-01").load()), 2)
 
 
 class TestRegistryAndIngest(unittest.TestCase):

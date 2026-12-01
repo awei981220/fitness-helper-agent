@@ -83,12 +83,16 @@ class MarkdownReader:
         status = str(frontmatter.get("status", "approved") or "approved")
         if status != "approved":
             raise SkipSourceError(f"status={status}，仅 approved 入索引：{path.name}")
+        # §2.2：`id` 是条目的全局唯一稳定标识；无 id 的 .md（如来源总账
+        # SOURCES.md）不是知识条目，不得进入索引。
+        resolved_entry_id = str(frontmatter.get("id") or "").strip()
+        if not resolved_entry_id:
+            raise SkipSourceError(f"缺少 frontmatter id，不入索引：{path.name}")
 
         root = meta.get("root")
         root_path = Path(root) if root else None
         blocks = self._parse_blocks(body)
         title = self._pick_title(blocks, frontmatter, path)
-        resolved_entry_id = str(frontmatter.get("id") or entry_id or path.stem)
 
         provenance = Provenance(
             entry_id=resolved_entry_id,
