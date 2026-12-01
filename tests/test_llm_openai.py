@@ -226,6 +226,22 @@ class OpenAICompatTest(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_client_construction_error_maps_unavailable(self):
+        # R-⑥1-03 连带：NO_PROXY 含 "[::1]" 时 AsyncClient 构造抛
+        # InvalidURL（不是 HTTPError），必须映射为 LLMUnavailableError。
+        llm = OpenAICompatibleLLM(
+            base_url="https://example.test/v1", model="m",
+            api_key="sk-test-secret", timeout_seconds=1.0)
+
+        async def scenario():
+            with mock.patch("agent.llm.httpx.AsyncClient",
+                            side_effect=httpx.InvalidURL("Invalid port: ':1]'")):
+                with self.assertRaises(LLMUnavailableError):
+                    await llm._client_or_create()
+
+        asyncio.run(scenario())
+        self.assertIsNone(llm._client)
+
     def test_non_json_body_raises_llm_error(self):
         # R-LLM-06：200 但响应体非 JSON → LLMError（类型化），
         # 不抛 httpx 原始 json 异常

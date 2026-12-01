@@ -288,7 +288,15 @@ class OpenAICompatibleLLM:
             return self._client
         async with self._client_lock:   # R-LLM-09：并发首次建连串行化
             if self._client is None:
-                self._client = httpx.AsyncClient(timeout=self._timeout)
+                try:
+                    self._client = httpx.AsyncClient(timeout=self._timeout)
+                except (httpx.InvalidURL, httpx.HTTPError,
+                        ValueError, TypeError) as exc:
+                    # R-⑥1-03 连带：NO_PROXY 含 "[::1]" 等写法时 AsyncClient
+                    # 构造即抛 InvalidURL（不是 HTTPError），必须映射为可重试的
+                    # LLMUnavailableError，避免 500 直接打到用户。
+                    raise LLMUnavailableError(
+                        f"模型客户端初始化失败：{type(exc).__name__}") from exc
                 self._owns_client = True
         return self._client
 
@@ -300,7 +308,8 @@ class OpenAICompatibleLLM:
                 headers={"Authorization": f"Bearer {self._api_key}",
                          "Content-Type": "application/json"},
                 json=payload)
-        except (httpx.TimeoutException, httpx.TransportError) as e:
+        except (httpx.TimeoutException, httpx.TransportError,
+                httpx.InvalidURL) as e:
             raise LLMUnavailableError(f"模型服务不可达：{e}") from e
         if r.status_code in (401, 403):
             raise LLMAuthenticationError(

@@ -22,7 +22,7 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, timedelta
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # 支持单模块运行（R-1A-15）
@@ -360,14 +360,14 @@ class TestDataRights(ApiTestBase):
 class TestCheckinsPagination(ApiTestBase):
     """日期校验窗口为 [注册日, 今天+1]：注册日回溯 10 天以获得 5 个合法日期。"""
 
-    _DAYS = ("2026-11-12", "2026-11-13", "2026-11-14",
-             "2026-11-15", "2026-11-16")
-
     def test_cursor_pagination_descending(self):
         uid = self._backdated_uid("alice", days_ago=10)
         tokens = issue_token_pair(_settings(), uid)
         headers = {"Authorization": f"Bearer {tokens['access_token']}"}
-        for d in self._DAYS:
+        # 不写死日历日期：否则运行日一过就会被账户创建日校验拒绝。
+        days = [(date.today() - timedelta(days=offset)).isoformat()
+                for offset in (4, 3, 2, 1, 0)]
+        for d in days:
             repo.upsert_checkin(uid, date.fromisoformat(d),
                                 workout_done=True, diet_followed=True,
                                 note=f"n-{d}")
@@ -376,23 +376,23 @@ class TestCheckinsPagination(ApiTestBase):
         self.assertEqual(page1.status_code, 200, page1.text)
         body1 = page1.json()
         self.assertEqual(len(body1["items"]), 2)
-        self.assertEqual(body1["items"][0]["date"], "2026-11-16")
-        self.assertEqual(body1["next_cursor"], "2026-11-15")
+        self.assertEqual(body1["items"][0]["date"], days[4])
+        self.assertEqual(body1["next_cursor"], days[3])
 
         page2 = self.client.get(
             f"/api/v1/checkins?limit=2&cursor={body1['next_cursor']}",
             headers=headers)
         body2 = page2.json()
-        self.assertEqual(body2["items"][0]["date"], "2026-11-14")
-        self.assertEqual(body2["items"][1]["date"], "2026-11-13")
-        self.assertEqual(body2["next_cursor"], "2026-11-13")
+        self.assertEqual(body2["items"][0]["date"], days[2])
+        self.assertEqual(body2["items"][1]["date"], days[1])
+        self.assertEqual(body2["next_cursor"], days[1])
 
         page3 = self.client.get(
             f"/api/v1/checkins?limit=2&cursor={body2['next_cursor']}",
             headers=headers)
         body3 = page3.json()
         self.assertEqual(len(body3["items"]), 1)
-        self.assertEqual(body3["items"][0]["date"], "2026-11-12")
+        self.assertEqual(body3["items"][0]["date"], days[0])
         self.assertIsNone(body3["next_cursor"])
 
     def _backdated_uid(self, username: str, days_ago: int) -> int:

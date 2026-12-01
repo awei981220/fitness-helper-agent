@@ -13,6 +13,7 @@
 """
 
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -36,6 +37,7 @@ def _write(tmpdir: str, relpath: str, content: str) -> str:
 class TestViolationsInFile(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
 
     def test_long_prose_line_reported(self):
         path = _write(self.tmp, "a.md",
@@ -75,6 +77,7 @@ class TestViolationsInFile(unittest.TestCase):
 class TestCollectionAndExclusion(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
 
     def test_excluded_dirs_not_collected(self):
         for rel in ("ok.md", ".venv/inner.md", ".git/inner.md",
@@ -93,6 +96,7 @@ class TestCollectionAndExclusion(unittest.TestCase):
 class TestMainExitCode(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
 
     def test_main_passes_on_clean_tree(self):
         _write(self.tmp, "ok.md", "短行\n")
