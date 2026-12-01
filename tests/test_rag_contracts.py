@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from rag.cache import VectorCache
 from rag.chunkers.heading import HeadingChunker
+from rag.chunkers.page import PageChunker
 from rag.embedders.fake import FakeEmbedder
 from rag.embedders.minimax import MiniMaxEmbedder
 from rag.errors import EmbeddingError, SkipSourceError, StoreError, UnknownComponentError
@@ -34,6 +35,7 @@ from rag.ingest import ingest_paths, iter_markdown_files
 from rag.ports import Filters
 from rag.query import Retriever
 from rag.readers.markdown import MarkdownReader
+from rag.readers.pdf import PdfReader
 from rag.registry import available, build_chunker, build_embedder, build_reader, build_store
 from rag.stores.memory import InMemoryStore
 from rag.text import estimate_tokens, tokenize
@@ -327,13 +329,16 @@ class TestRetrieverDiversity(unittest.TestCase):
 class TestRegistryAndIngest(unittest.TestCase):
     def test_registry_whitelist(self):
         self.assertIsInstance(build_reader("markdown"), MarkdownReader)
+        self.assertIsInstance(build_reader("pdf"), PdfReader)
+        self.assertEqual(available("reader"), ["markdown", "pdf"])
         self.assertIsInstance(build_chunker("heading"), HeadingChunker)
+        self.assertIsInstance(build_chunker("page"), PageChunker)
         self.assertIsInstance(build_store("memory"), InMemoryStore)
         self.assertIsInstance(build_embedder("fake", dim=8), FakeEmbedder)
         with self.assertRaises(UnknownComponentError) as ctx:
             build_store("chroma")
         self.assertIn("memory", str(ctx.exception))
-        self.assertEqual(available("chunker"), ["heading"])
+        self.assertEqual(available("chunker"), ["heading", "page"])
 
     def test_ingest_report(self):
         paths = iter_markdown_files(FIXTURES)

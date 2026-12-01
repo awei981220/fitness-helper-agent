@@ -8,15 +8,18 @@
 from __future__ import annotations
 
 from rag.chunkers.heading import HeadingChunker
+from rag.chunkers.page import PageChunker
 from rag.embedders.fake import FakeEmbedder
 from rag.embedders.minimax import MiniMaxEmbedder
 from rag.errors import UnknownComponentError
 from rag.models import Document
+from rag.ports import ChunkerPort, ReaderPort
 from rag.readers.markdown import MarkdownReader
+from rag.readers.pdf import PdfReader
 from rag.stores.memory import InMemoryStore
 
-READERS: dict[str, type] = {"markdown": MarkdownReader}
-CHUNKERS: dict[str, type] = {"heading": HeadingChunker}
+READERS: dict[str, type] = {"markdown": MarkdownReader, "pdf": PdfReader}
+CHUNKERS: dict[str, type] = {"heading": HeadingChunker, "page": PageChunker}
 ENRICHERS: dict[str, type] = {}
 EMBEDDERS: dict[str, type] = {"minimax": MiniMaxEmbedder, "fake": FakeEmbedder}
 STORES: dict[str, type] = {"memory": InMemoryStore}
@@ -29,11 +32,12 @@ def _lookup(kind: str, table: dict[str, type], name: str) -> type:
         raise UnknownComponentError(kind, name, list(table)) from None
 
 
-def build_reader(name: str = "markdown") -> MarkdownReader:
+def build_reader(name: str = "markdown") -> ReaderPort:
     return _lookup("reader", READERS, name)()
 
 
-def build_chunker(spec: str = "auto", doc: Document | None = None) -> HeadingChunker:
+def build_chunker(spec: str = "auto", doc: Document | None = None
+                  ) -> ChunkerPort:
     name = auto_chunker_name(doc) if spec == "auto" else spec
     return _lookup("chunker", CHUNKERS, name)()
 
