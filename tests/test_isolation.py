@@ -174,7 +174,7 @@ class TestRagDependencyWhitelist(unittest.TestCase):
                         yield path, node.module.split(".")[0]
 
     def test_only_stdlib_and_rag(self):
-        allowed = set(sys.stdlib_module_names) | {"rag", "httpx"}
+        allowed = set(sys.stdlib_module_names) | {"rag", "httpx", "pypdf"}
         offenders = [
             f"{path.relative_to(self.RAG_DIR)} -> {name}"
             for path, name in self._imports()
@@ -197,6 +197,16 @@ class TestRagDependencyWhitelist(unittest.TestCase):
             if name == "httpx" and "embedders" not in path.parts
         ]
         self.assertEqual(offenders, [], f"httpx 只允许在 embedders：{offenders}")
+
+    def test_pypdf_only_in_pdf_reader(self):
+        """⑥-6a：pypdf 只允许在 rag/readers/pdf.py（运行时懒加载）。"""
+        offenders = [
+            str(path.relative_to(self.RAG_DIR))
+            for path, name in self._imports()
+            if name == "pypdf"
+            and not (path.parent.name == "readers" and path.name == "pdf.py")
+        ]
+        self.assertEqual(offenders, [], f"pypdf 只允许在 readers/pdf.py：{offenders}")
 
 
 if __name__ == "__main__":

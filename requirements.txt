@@ -15,3 +15,6 @@ uvicorn[standard]>=0.54,<1.0  # ASGI 服务器（部署侧启动入口）
 PyJWT>=2.10,<3.0         # access/refresh 令牌签发与校验
 argon2-cffi>=23.1,<26.0  # Argon2id 口令散列
 httpx>=0.28,<1.0         # TestClient 依赖（API 层测试）
+
+# ⑥-6：PDF 摄取（仅离线脚本/Reader 使用，运行时不加载）
+pypdf>=7,<8              # PDF 文本层提取（BSD-3-Clause，纯 Python）
