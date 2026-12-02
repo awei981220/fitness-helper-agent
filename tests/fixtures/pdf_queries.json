@@ -1,0 +1,38 @@
+[
+  {
+    "id": "pdf_q01",
+    "query": "深蹲膝盖对准脚尖",
+    "expected": ["pdf_strength_guide"],
+    "type": "页码定位"
+  },
+  {
+    "id": "pdf_q02",
+    "query": "深蹲下蹲深度图注",
+    "expected": ["pdf_strength_guide"],
+    "type": "图注"
+  },
+  {
+    "id": "pdf_q03",
+    "query": "硬拉起始姿势",
+    "expected": ["pdf_strength_guide"],
+    "type": "多页长文"
+  },
+  {
+    "id": "pdf_q04",
+    "query": "训练后蛋白质补充时机图注",
+    "expected": ["pdf_nutrition_guide"],
+    "type": "图注"
+  },
+  {
+    "id": "pdf_q05",
+    "query": "碳水时机训练前",
+    "expected": ["pdf_nutrition_guide"],
+    "type": "表格段落"
+  },
+  {
+    "id": "pdf_q06",
+    "query": "扫描件 OCR 文本层",
+    "expected": [],
+    "type": "扫描件负样本"
+  }
+]
