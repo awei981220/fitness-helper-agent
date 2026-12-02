@@ -102,7 +102,18 @@ def create_app(settings: ApiSettings | None = None,
     app.state.embedder = embedder
     # ⑥-3/⑥-4：知识检索门面（惰性建索引；测试可注入 Fake）
     app.state.retriever = retriever or KnowledgeRetriever(
-        extra_dirs=list(settings.knowledge_extra_dirs))
+        extra_dirs=list(settings.knowledge_extra_dirs),
+        index_dir=settings.rag_index_dir,
+        space=(getattr(embedder, "space", f"text:{settings.embedding_model}")
+               if embedder else "text:none"),
+        embedder=embedder,
+        top_k=settings.rag_top_k,
+        min_bm25=settings.rag_min_bm25,
+        min_cosine=settings.rag_min_cosine,
+        warmup=settings.rag_warmup,
+        readers=settings.rag_readers,
+        chunker=settings.rag_chunker,
+        store=settings.rag_store)
     # ⑥-4/R-⑥4-03：外置语料目录缺失/为空时启动告警，按仓库内语料继续
     for raw_dir in settings.knowledge_extra_dirs:
         extra = Path(raw_dir)

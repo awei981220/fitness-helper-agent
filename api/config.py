@@ -56,6 +56,15 @@ class ApiSettings:
     embedding_group_id: str | None = None
     # ⑥-4：外置知识目录（版权书籍/内部资料，逗号分隔）
     knowledge_extra_dirs: tuple[str, ...] = ()
+    # ⑥-6d：RAG_* 配置（R-⑥4-04）；默认值与知识文档 §10 一致
+    rag_top_k: int = 4
+    rag_min_bm25: float = 1.0
+    rag_min_cosine: float = 0.30
+    rag_warmup: bool = False
+    rag_readers: tuple[str, ...] = ("markdown",)
+    rag_chunker: str = "auto"
+    rag_store: str = "memory"
+    rag_index_dir: str | None = None
 
 
 def load_settings() -> ApiSettings:
@@ -87,6 +96,9 @@ def load_settings() -> ApiSettings:
     extra_dirs = tuple(
         item.strip() for item in os.getenv(
             "KNOWLEDGE_EXTRA_DIRS", "").split(",") if item.strip())
+    rag_readers = tuple(
+        item.strip() for item in os.getenv(
+            "RAG_READERS", "markdown").split(",") if item.strip())
     return ApiSettings(
         secrets=store,
         cors_origins=origins or ("http://localhost:5173",),
@@ -108,6 +120,15 @@ def load_settings() -> ApiSettings:
         embedding_group_id=(
             os.getenv("EMBEDDING_GROUP_ID") or "").strip() or None,
         knowledge_extra_dirs=extra_dirs,
+        rag_top_k=int(os.getenv("RAG_TOP_K", "4")),
+        rag_min_bm25=float(os.getenv("RAG_MIN_BM25", "1.0")),
+        rag_min_cosine=float(os.getenv("RAG_MIN_COSINE", "0.30")),
+        rag_warmup=_env_flag("RAG_WARMUP"),
+        rag_readers=rag_readers or ("markdown",),
+        rag_chunker=os.getenv("RAG_CHUNKER", "auto").strip() or "auto",
+        rag_store=os.getenv("RAG_STORE", "memory").strip() or "memory",
+        rag_index_dir=(
+            os.getenv("KNOWLEDGE_INDEX_DIR") or "").strip() or None,
     )
 
 

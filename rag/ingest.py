@@ -11,9 +11,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
-from rag.errors import EmbeddingError, RagError, SkipSourceError
+from rag.errors import EmbeddingError, IngestError, RagError, SkipSourceError
+from rag.models import Document
 from rag.ports import EMBEDDING_BATCH, ChunkerPort, EmbedderPort, ReaderPort, StorePort
 from rag.readers.markdown import is_skipped
 
@@ -31,6 +32,8 @@ class IngestReport:
     chunker: str = ""
     reader_version: str = ""
     chunker_version: str = ""
+    chunkers: list[str] = field(default_factory=list)
+    chunker_versions: list[str] = field(default_factory=list)
     embedder: str | None = None
     embedder_model: str = ""
     pipeline_version: str = PIPELINE_VERSION
@@ -50,23 +53,29 @@ def ingest_paths(
     paths: Iterable[str | Path],
     *,
     reader: ReaderPort,
-    chunker: ChunkerPort,
+    chunker: ChunkerPort | None = None,
+    chunker_for_doc: Callable[[Document], ChunkerPort] | None = None,
     store: StorePort,
     embedder: EmbedderPort | None = None,
     root: str | Path | None = None,
     max_chars: int = 600,
 ) -> IngestReport:
+    if chunker is None and chunker_for_doc is None:
+        raise IngestError("ingest_paths 需要 chunker 或 chunker_for_doc")
     root_path = Path(root) if root is not None else None
     reader_meta = {"root": str(root_path) if root_path else ""}
+    initial_chunker = getattr(chunker, "name", "auto") if chunker else "auto"
     report = IngestReport(
         reader=getattr(reader, "name", ""),
-        chunker=getattr(chunker, "name", ""),
+        chunker=initial_chunker,
         reader_version=getattr(reader, "version", ""),
-        chunker_version=getattr(chunker, "version", ""),
+        chunker_version=getattr(chunker, "version", "") if chunker else "",
         embedder=getattr(embedder, "name", "") if embedder is not None else None,
         embedder_model=getattr(embedder, "model", "") if embedder is not None else "",
     )
     all_chunks = []
+    chunker_names: set[str] = set()
+    chunker_versions: set[str] = set()
     for raw_path in paths:
         path = Path(raw_path)
         try:
@@ -78,11 +87,24 @@ def ingest_paths(
             report.failures.append(f"{path.name}: {exc}")
             continue
         report.sources += 1
+        selected = (chunker_for_doc(doc) if chunker_for_doc is not None
+                    else chunker)
+        if selected is None:
+            report.failures.append(f"{path.name}: 无法选择 chunker")
+            continue
+        chunker_names.add(getattr(selected, "name", ""))
+        chunker_versions.add(str(getattr(selected, "version", "")))
         try:
-            all_chunks.extend(chunker.chunk(doc, max_chars=max_chars))
+            all_chunks.extend(selected.chunk(doc, max_chars=max_chars))
         except RagError as exc:
             report.failures.append(f"{path.name}: {exc}")
     report.chunks = len(all_chunks)
+    if chunker_names:
+        report.chunkers = sorted(name for name in chunker_names if name)
+        report.chunker_versions = sorted(
+            version for version in chunker_versions if version)
+        report.chunker = ",".join(report.chunkers)
+        report.chunker_version = ",".join(report.chunker_versions)
 
     vectors: dict[str, list[float]] = {}
     if embedder is not None and all_chunks:

@@ -19,11 +19,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from rag.chunkers.heading import HeadingChunker
 from rag.errors import SkipSourceError
 from rag.ingest import iter_markdown_files
 from rag.query import Retriever
 from rag.readers.markdown import MarkdownReader
+from rag.registry import build_chunker
 from rag.stores.memory import InMemoryStore
 
 DEFAULT_QUERIES = ROOT / "tests" / "fixtures" / "knowledge_queries.json"
@@ -41,7 +41,6 @@ def load_queries(path: str | Path) -> list[dict]:
 
 def load_chunks(knowledge_dirs: list[str | Path], *, max_chars: int = 600):
     reader = MarkdownReader()
-    chunker = HeadingChunker()
     chunks = []
     for directory in knowledge_dirs:
         for path in iter_markdown_files(directory):
@@ -50,6 +49,7 @@ def load_chunks(knowledge_dirs: list[str | Path], *, max_chars: int = 600):
                                   meta={"root": str(directory)})
             except SkipSourceError:
                 continue
+            chunker = build_chunker("auto", doc)
             chunks.extend(chunker.chunk(doc, max_chars=max_chars))
     return chunks
 

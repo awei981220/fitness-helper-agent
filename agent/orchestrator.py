@@ -446,20 +446,28 @@ class FitnessAgent:
         for index, chunk in enumerate(chunks, start=1):
             key = f"K{index}"
             heading = chunk.heading_path or str(chunk.locator.get("heading", ""))
+            locator = dict(chunk.locator or {})
+            page = locator.get("page")
+            figure = locator.get("figure")
+            location = ""
+            if page:
+                location = f" p.{page}"
+                if figure:
+                    location += f" {figure}"
             block_lines.append(
-                f"[{key}] {chunk.title} › {heading}"
+                f"[{key}] {chunk.title}{location} › {heading}"
                 f"（id: {chunk.chunk_id}，来源：{chunk.source}）\n{chunk.text}")
             citations.append({
                 "key": key,
                 "chunk_id": chunk.chunk_id,
                 "title": chunk.title,
                 "source": chunk.source,
-                "locator": dict(chunk.locator),
+                "locator": locator,
                 "cited": False,
             })
             items.append({"key": key, "chunk_id": chunk.chunk_id,
                           "title": chunk.title, "heading": heading,
-                          "text": chunk.text})
+                          "text": chunk.text, "locator": locator})
         return block_lines, citations, items
 
     @staticmethod

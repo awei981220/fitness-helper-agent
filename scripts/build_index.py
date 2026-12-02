@@ -25,12 +25,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from rag.cache import VectorCache
-from rag.chunkers.heading import HeadingChunker
 from rag.embedders.fake import FakeEmbedder
 from rag.embedders.minimax import MiniMaxEmbedder
 from rag.ingest import (PIPELINE_VERSION, IngestReport, ingest_paths,
                         iter_markdown_files)
 from rag.readers.markdown import MarkdownReader
+from rag.registry import build_chunker
 from rag.stores.memory import InMemoryStore
 
 DEFAULT_OUT = "data/knowledge_index"
@@ -80,20 +80,24 @@ def build_index(
 ) -> dict:
     out_path = Path(out_dir)
     reader = MarkdownReader()
-    chunker = HeadingChunker()
     store = InMemoryStore()
     chunks = []
     total = IngestReport()
     for directory in knowledge_dirs:
         paths = iter_markdown_files(directory)
-        report = ingest_paths(paths, reader=reader, chunker=chunker,
-                              store=store, embedder=None,
-                              root=directory, max_chars=max_chars)
+        report = ingest_paths(
+            paths, reader=reader,
+            chunker_for_doc=lambda doc: build_chunker("auto", doc),
+            store=store, embedder=None, root=directory, max_chars=max_chars)
         total.sources += report.sources
         total.skipped += report.skipped
         total.failures.extend(report.failures)
+        total.chunkers.extend(report.chunkers)
+        total.chunker_versions.extend(report.chunker_versions)
         chunks.extend(store.chunks)
         store = InMemoryStore()
+    total.chunkers = sorted(set(total.chunkers))
+    total.chunker_versions = sorted(set(total.chunker_versions))
 
     # §3.3：chunk_id 全局唯一——跨目录（KNOWLEDGE_EXTRA_DIRS）重复必须在
     # 写清单前响亮失败，不能把冲突留给运行时加载。
@@ -127,11 +131,14 @@ def build_index(
         "chunks": [asdict(chunk) for chunk in chunks],
         "meta": {
             "built_at": datetime.now(timezone.utc).isoformat(),
-            "knowledge_dirs": [str(Path(item)) for item in knowledge_dirs],
+            "knowledge_dirs": [str(Path(item).resolve())
+                               for item in knowledge_dirs],
             "reader": reader.name,
             "reader_version": getattr(reader, "version", ""),
-            "chunker": chunker.name,
-            "chunker_version": getattr(chunker, "version", ""),
+            "chunker": ",".join(total.chunkers) or "auto",
+            "chunker_version": ",".join(total.chunker_versions),
+            "chunkers": total.chunkers,
+            "chunker_versions": total.chunker_versions,
             "embedder": getattr(embedder, "name", None) if embedder is not None else None,
             "embedder_model": getattr(embedder, "model", "") if embedder is not None else "",
             "pipeline_version": PIPELINE_VERSION,
@@ -151,6 +158,7 @@ def build_index(
         "space": space,
         "chunks": len(chunks),
         "sources": total.sources,
+        "chunkers": total.chunkers,
         "skipped": total.skipped,
         "embedding_failed": embedding_failed,
         "failures": total.failures,

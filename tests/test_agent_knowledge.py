@@ -134,6 +134,15 @@ class TestKnowledgeIntegration(AgentTestBase):
         self.assertLessEqual(
             sum(estimate_tokens(chunk.text) for chunk in chunks), 1200)
 
+    def test_knowledge_block_includes_page_and_figure(self):
+        chunk = _chunk("strength_guide", "力量训练指南", "动作要领")
+        chunk.locator = {"page": 88, "figure": "图 3-2"}
+        blocks, citations, items = FitnessAgent._format_knowledge([chunk])
+        self.assertIn("p.88", blocks[0])
+        self.assertIn("图 3-2", blocks[0])
+        self.assertEqual(citations[0]["locator"]["page"], 88)
+        self.assertEqual(items[0]["locator"]["figure"], "图 3-2")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,9 +24,11 @@ from storage.models import Base  # noqa: E402
 
 config = context.config
 
-# 日志配置来自 alembic.ini
+# 日志配置来自 alembic.ini。disable_existing_loggers=False：
+# 迁移不应关闭进程内已存在的应用 logger（否则同进程测试/服务的
+# 后续 warning 被静默吞掉；ALEMBIC 的 fileConfig 默认 True 会如此）。
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 # ConfigParser 会对值做 % 插值：DATABASE_URL 中百分号编码的密码（如 %40）
 # 必须先转义为 %%，否则 set_main_option 直接抛 ValueError（R-1A-03）。
