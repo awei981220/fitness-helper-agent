@@ -45,7 +45,9 @@ agent/
 ├── events.py         # SSE 事件判别联合（Token/ToolStart/ToolResult/Error/Done/Cancelled/Heartbeat/Reconnect）
 ├── llm.py            # LLMPort 协议 + ScriptedLLM 测试基座
 ├── prompts.py        # 系统提示词模板（角色/数字纪律/引用纪律/红线纪律）
-├── intake.py         # 采集状态机：19 个必填字段按序采集（确定性控制）
+├── intake.py         # 采集状态机：19 个必填字段按序采集（确定性控制；别名/模糊/evidence/逐字段采用）
+├── intake_safety.py  # SAFETY_LEXICON 安全扫描：分句归属判定 + 指代规则（无 LLM，确定性）
+├── intake_llm.py     # 采集 LLM 辅助层：extract（契约 JSON 清洗）/ phrase（首问润色+白名单闸门）
 ├── safety.py         # 红线评估 + 落库（safety_assessments）+ SafetyGateError 硬门禁
 ├── plan_builder.py   # 确定性计划 JSON 生成 + 写入口统一校验（R-2A-10/14）
 ├── guard.py          # 输出校验：数字可溯（±0.51 容差）+ 免责声明必附 + 引用校验
@@ -100,10 +102,38 @@ class IntakeStateMachine:
         # 从既有档案续采（只增不减）；非采集字段（如 schema_version）忽略
     def next_question(self) -> tuple[str, str] | None: ...  # (字段名, 文案)；None=完成
     def feed(self, raw: str) -> tuple[str, Any]: ...         # ok / parse_error / redline
+    def feed_parsed(self, parsed: dict) -> dict: ...  # 逐字段独立采用（LLM 提取结果入口）
+    def retract(self, field: str) -> None: ...        # 恢复路径撤回字段（仅内存）
+    def set_answer(self, field: str, value: Any) -> None: ...  # 扫描确认直接写档（标准值）
 ```
 
 流程：`问答循环 → 19 项收齐 → validate_profile → check_safety_redline →
 blocked 输出就医引导并终止；通过则进入计划生成`。
+
+**2026-12-09 智能化扩展**（定稿见 `docs/superpowers/specs/2026-12-09-采集
+智能化与卡死修复-design.md`，此处为契约摘要）：
+
+- `IntakeField` 携带元数据：`options / multi / aliases（唯一同义表，
+  歧义口语不设别名）`；`_parse_diseases / _parse_injuries` 归一存标准名。
+- 每轮消息管道（`orchestrator._ensure_profile`，0~6 步）：裸确认词本地
+  拦截（零 LLM）→ SAFETY_LEXICON 安全扫描（`intake_safety.scan`，分句
+  归属判定 + 否定窗 + 指代规则）→ `intake_llm.extract`（每轮 ≤1 次调用，
+  失败静默降级为严格解析）→ 逐字段三关（本地 parser / evidence 强度 /
+  关联校验）→ 固定文案拼装（回显 → side_answer → 扫描确认 → 过渡句 →
+  回采题 → 常驻重置提示）。
+- extract 输出契约 JSON：`{fields: {name: {value, evidence}}, side_q,
+  side_answer}`——值一律原始字符串，服务端做最终校验；evidence 强度不足
+  的合法值进确认槽（kind=value）；扫描命中进确认槽（kind=scan，按类别
+  合并上限 4，scan 优先于 value）；确认槽同一时刻一项，value 排队上限 1。
+- 打断提问先答后采：side_q 经知识检索（疑问词预筛 k=4）由模型回答并受
+  守卫（数字可溯 / 引用存在性 / 健康敏感词门），`[K#]` 下发前剥离；
+  回答后固定拼接"回到刚才的问题"。
+- done 路径：`validate_profile_fields` 首个错误字段 → retract 重问（落
+  库 assistant）；同字段 2 次未过 → 重置引导；收齐时未结案的扫描确认
+  项强制撤回对应字段（自述必入档不变式）。
+- `intake_llm` 默认 `None`=关闭（测试零 LLM 调用断言保持有效）；生产经
+  `create_app` 注入独立适配器实例（8s 短超时 / max_retries=2，与聊天主
+  链路配置解耦）。
 
 ### 4.3 safety.py —— 红线评估与硬门禁
 
@@ -207,6 +237,7 @@ generator，按序产出 `events.py` 判别联合事件（SSE 直出）：
 | 层级 | 内容 | 实际文件 |
 |---|---|---|
 | 状态机单测 | 19 步采集全流程、解析错误重问、档案续采 | `tests/test_agent.py::TestIntakePipeline` |
+| 采集智能化 | 安全扫描归属/指代、确认槽、extract/phrase 契约、降级零 LLM、拼装顺序 | `tests/test_intake_smart.py` |
 | 红线专项 | blocked 档案绝无可能生成计划（断言生成分支未触发）、趋势红线 | `tests/test_agent.py`、`tests/test_2b_memory.py` |
 | 输出校验 | 数字可溯/免责声明/重写后拒答 | `tests/test_agent.py` |
 | 编排集成 | ScriptedLLM 跑通"采集→红线→生成→校验"，取消与注入防御 | `tests/test_agent.py` |
