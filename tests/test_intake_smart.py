@@ -41,9 +41,10 @@ from agent import FitnessAgent, ScriptedLLM
 from agent.events import CancelledEvent, DoneEvent, TokenEvent
 from agent.intake import INTAKE_FIELDS, _BY_NAME, fuzzy_resolve
 from agent.intake_llm import (
-    evidence_supports, extract, phrase, phrase_gate_passes,
-    question_keywords,
+    SIDE_ANSWER_FALLBACK, evidence_supports, extract, phrase,
+    phrase_gate_passes, question_keywords,
 )
+from agent.orchestrator import _INTAKE_REPLY_MAX, _fit_reply, _p
 from agent.intake_safety import scan
 from storage import repository as repo
 from storage.engine import init_db, session_scope
@@ -257,10 +258,34 @@ class TestExtractContract(unittest.TestCase):
 
 class TestPhraseGate(unittest.TestCase):
     def test_gate_requires_question_mark_and_keyword(self):
-        kws = question_keywords(_BY_NAME["sex"].question)
+        kws = question_keywords("sex", _BY_NAME["sex"].question)
         self.assertTrue(phrase_gate_passes("想先了解您的生理性别，方便吗？", kws))
         self.assertFalse(phrase_gate_passes("告诉我你的性别", kws))   # 缺「？」
         self.assertFalse(phrase_gate_passes("随便聊聊吧？", kws))      # 缺核心词
+
+    def test_field_keywords_configured_not_filler(self):
+        # R-IL-69：核心词按字段配置，"您的"等填充词不并入
+        kws = question_keywords("sex", _BY_NAME["sex"].question)
+        self.assertIn("生理性别", kws)
+        self.assertFalse(any("您的" in k for k in kws))
+        # 无表项字段回退题面启发式
+        from agent.intake import IntakeField
+        f = IntakeField("adhoc_field", "您的自定义问题（甲/乙）？", str)
+        fallback = question_keywords("adhoc_field", f.question)
+        self.assertEqual(fallback, ["您的自定义问题"])
+
+    def test_field_label_table(self):
+        # R-IL-69：回显/待确认标签取字段固定标签表，不再题面截取
+        from agent.orchestrator import _FIELD_LABELS, _field_label
+        self.assertEqual(_field_label(_BY_NAME["sex"]), "性别")
+        self.assertEqual(_field_label(_BY_NAME["diseases"]), "基础疾病")
+        # 标签表覆盖全部采集字段（防新字段漏配）
+        missing = [f.name for f in INTAKE_FIELDS
+                   if f.name not in _FIELD_LABELS]
+        self.assertEqual(missing, [])
+        # 缺表项回退字段名，不报错
+        adhoc = type(_BY_NAME["sex"])("adhoc_field", "某问题？", str)
+        self.assertEqual(_field_label(adhoc), "adhoc_field")
 
     def test_phrase_fallbacks_to_fixed_question(self):
         sex = _BY_NAME["sex"]
@@ -281,6 +306,49 @@ class TestPhraseGate(unittest.TestCase):
         out = asyncio.run(go())
         self.assertIn("？", out)
         self.assertIn("生理性别", out)
+
+
+class TestFitReplyParts(unittest.TestCase):
+    """v0.9 R-IL-70/85：部件类型截断与固定部件超 800 拆消息。"""
+
+    def test_short_reply_single_message(self):
+        msgs = _fit_reply([_p("a"), _p("b")])
+        self.assertEqual(msgs, ["a\n\nb"])
+
+    def test_side_truncated_fixed_intact(self):
+        # 超长时仅 side 部件被截到预算内，固定部件原样，总长 ≤800
+        side = "副" * 900
+        fixed = "回显" * 10
+        msgs = _fit_reply([_p(fixed), _p(side, side=True), _p("重置提示")])
+        self.assertEqual(len(msgs), 1)
+        self.assertIn(fixed, msgs[0])
+        self.assertIn("重置提示", msgs[0])
+        self.assertNotIn(side, msgs[0])
+        self.assertLessEqual(len(msgs[0]), _INTAKE_REPLY_MAX)
+
+    def test_fixed_over_800_splits_messages(self):
+        # 固定部件合计超 800 → 拆多条消息；各部件永不截断、顺序保留
+        parts_text = ["问" * 500, "回采" * 200, "重置" * 200]
+        msgs = _fit_reply([_p(t) for t in parts_text])
+        self.assertGreaterEqual(len(msgs), 2)
+        joined = "\n\n".join(msgs)
+        for t in parts_text:
+            self.assertIn(t, joined)
+        for m in msgs:
+            self.assertLessEqual(len(m), _INTAKE_REPLY_MAX)
+
+    def test_side_falls_back_when_fixed_too_large(self):
+        # 固定部件已超 800（side 截无可截）→ side 整段回落固定话术
+        side = "副" * 900
+        big_fixed = "确" * 700
+        msgs = _fit_reply([_p(big_fixed), _p(side, side=True),
+                           _p("重置" * 200)])
+        joined = "\n\n".join(msgs)
+        self.assertIn(SIDE_ANSWER_FALLBACK, joined)
+        self.assertNotIn(side, joined)
+        self.assertGreaterEqual(len(msgs), 2)
+        for m in msgs:
+            self.assertLessEqual(len(m), _INTAKE_REPLY_MAX)
 
 
 # ---------------------------------------------------------------------------
@@ -319,7 +387,8 @@ class TestSmartIntakePipeline(AgentBase):
         events = self.run_agent(agent, "我是男生")
         token = self.last_token(events)
         # R-IL-49 拼装顺序：回显 → 过渡句 → 回采题 → 常驻重置提示
-        self.assertIn("已记录：您的生理性别=男", token)
+        # （R-IL-69：标签=字段固定标签表"性别"，不再题面截取"您的生理性别"）
+        self.assertIn("已记录：性别=男", token)
         self.assertIn("好的，已记录。", token)
         self.assertIn("（继续采集：您的年龄（岁）？）", token)
         self.assertIn("重置", token)
@@ -605,6 +674,15 @@ class TestSmartIntakePipeline(AgentBase):
         token = self.last_token(events)
         self.assertIn("待确认：训练环境=在家练", token)
 
+    def test_meta_question_detection(self):
+        # R-IL-76 元问题本地判定（零 LLM）
+        from agent.orchestrator import _is_meta_question
+        self.assertTrue(_is_meta_question("为什么问这个"))
+        self.assertTrue(_is_meta_question("问这个干嘛"))
+        self.assertTrue(_is_meta_question("你为什么要采集这些信息"))
+        self.assertFalse(_is_meta_question("空腹训练好不好"))
+        self.assertFalse(_is_meta_question("男"))
+
     # ------------------------------------------------------------------
     # P2 技术债批 A（2026-12-09 方案）：R-IL-68/71/72
     # ------------------------------------------------------------------
@@ -673,6 +751,25 @@ class TestSmartIntakePipeline(AgentBase):
         token = self.last_token(events)
         self.assertIn("已记录：基础疾病=高血压", token)
         self.assertIn("待确认：训练环境=在家练", token)
+
+    def test_p2_76_meta_question_fixed_answer(self):
+        # 元问题"为什么问这个" → 固定口径回答（R-IL-76）：跳过知识检索、
+        # 不走模型生成/健康门/守卫
+        from unittest import mock
+        intake = ScriptedLLM()
+        intake.push("在开始之前，想先了解一下您的生理性别，方便吗？")
+        intake.push(_extract_json(side_q="为什么问这个",
+                                  side_answer="随意生成的回答"))
+        agent = self.make_agent(ScriptedLLM(), intake)
+        self.run_agent(agent, "开始")
+        with mock.patch.object(agent, "_search_knowledge",
+                               new=mock.AsyncMock(return_value=[])) as m:
+            events = self.run_agent(agent, "为什么问这个")
+        m.assert_not_called()  # 元问题跳过知识检索
+        token = self.last_token(events)
+        self.assertIn("这些问题用于评估你的健康状况，确保训练计划安全。",
+                      token)
+        self.assertNotIn("随意生成的回答", token)  # 不走模型生成
 
 
 if __name__ == "__main__":

@@ -42,6 +42,9 @@ RESET_HINT = "（如需修改已填内容，回复「重置」）"
 SIDE_ANSWER_FALLBACK = (
     "这个问题等你的档案建立后，我再结合你的情况详细解答"
 )
+# 元问题固定口径（v0.9 R-IL-76）："为什么问这个"类问题不检索不生成，
+# 直接固定说明
+META_ANSWER = "这些问题用于评估你的健康状况，确保训练计划安全。"
 HEALTH_GATE_FALLBACK = (
     "你提到的内容涉及健康状况，我先帮你记录，具体情况建议咨询医生，"
     "档案建立后我会结合你的情况给出更稳妥的建议。"
@@ -210,8 +213,38 @@ _KEYWORD_FILLER = (
 _KEYWORD_RE = re.compile(r"[一-鿿]+")
 
 
-def question_keywords(question: str) -> list[str]:
-    """从题目提取题面核心词（白名单闸门用，R-IL-51/58）。"""
+# 字段核心词表（v0.9 R-IL-69）：phrase 白名单闸门用；按字段配置避免把
+# "您的"等填充词整段并入关键词（旧实现对"您的生理性别是"整段判重，
+# 闸门过严）；无表项字段回退题面启发式
+_FIELD_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "sex": ("生理性别", "性别"),
+    "age": ("年龄",),
+    "height_cm": ("身高",),
+    "weight_kg": ("体重",),
+    "diseases": ("基础疾病", "疾病"),
+    "injuries": ("伤病", "伤病部位"),
+    "medications": ("药物", "服药"),
+    "pregnancy": ("孕产期", "孕产"),
+    "ed_weight_distress": ("体重", "进食"),
+    "ed_binge_purge": ("暴食", "催吐"),
+    "primary_goal": ("训练主目标", "目标"),
+    "goal_horizon_weeks": ("周期", "周"),
+    "environment": ("训练环境", "环境"),
+    "days_per_week": ("天数", "每周"),
+    "session_minutes": ("时长", "每次"),
+    "experience": ("训练经验", "经验"),
+    "daily_activity": ("日常活动", "活动量"),
+    "dietary_restrictions": ("饮食禁忌", "禁忌"),
+    "eat_out_freq": ("外食频率", "外食"),
+}
+
+
+def question_keywords(name: str, question: str) -> list[str]:
+    """字段核心词（白名单闸门用，R-IL-51/58/69）：优先查字段配置表，
+    无表项回退题面启发式（整段中文 run，剔除填充词）。"""
+    configured = _FIELD_KEYWORDS.get(name)
+    if configured is not None:
+        return list(configured)
     words: list[str] = []
     for run in _KEYWORD_RE.findall(question):
         if len(run) < 2 or run in _KEYWORD_FILLER:
@@ -231,7 +264,7 @@ async def phrase(llm: LLMPort,
                  collected_labels: list[str] | None = None,
                  ) -> str:
     """生成首问自然文案；任何失败/闸门不通过 → 回落固定题目。"""
-    keywords = question_keywords(next_field.question)
+    keywords = question_keywords(next_field.name, next_field.question)
     system = _PHRASE_SYSTEM.format(
         name=next_field.name,
         question=next_field.question,

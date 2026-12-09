@@ -61,6 +61,17 @@ _REFUSAL_GUIDE = ("暂时无法生成合规的回复，请稍后重试或联系�
 _INTAKE_REPLY_MAX = 800  # R-IL-61：单条采集回复总长上限
 _INQUIRY_WORDS = ("吗", "么", "呢", "好不好", "行不行", "要不要", "能不能",
                   "可不可以", "可以吗", "安全吗", "为什么", "怎么", "如何", "咋")
+
+
+def _is_meta_question(text: str) -> bool:
+    """元问题判定（v0.9 R-IL-76，零 LLM）：询问采集问题本身用意的话
+    （"为什么问这个/问这个干嘛"）——固定口径回答，不进知识检索/模型。"""
+    if "为什么" in text and "问" in text:
+        return True
+    return any(p in text for p in ("问这个干嘛", "问这个干什么",
+                                   "问这些干嘛", "问这些干什么",
+                                   "问这个有什么用", "为什么要采集",
+                                   "为什么要填"))
 _SCAN_MERGE_CAP = 5  # §6.4 step 2：合并后确认项上限（每类一项，
 # v0.9 R-IL-72：ED 拆 binge/distress 两类后共 5 类，cap 同步 4→5）
 
@@ -87,10 +98,24 @@ class _ConfirmState:
     queue: dict | None = None
 
 
+# 字段固定标签表（v0.9 R-IL-69）：回显/待确认文案用，不再从题面截取
+# （旧实现回显"您的生理性别=男"）；新字段进 INTAKE_FIELDS 时缺表项回退
+# 字段名，不报错
+_FIELD_LABELS = {
+    "sex": "性别", "age": "年龄", "height_cm": "身高", "weight_kg": "体重",
+    "diseases": "基础疾病", "injuries": "伤病部位", "medications": "药物",
+    "pregnancy": "孕产期", "ed_weight_distress": "体重/进食困扰",
+    "ed_binge_purge": "暴食/催吐", "primary_goal": "训练主目标",
+    "goal_horizon_weeks": "期望周期", "environment": "训练环境",
+    "days_per_week": "每周天数", "session_minutes": "每次时长",
+    "experience": "训练经验", "daily_activity": "日常活动",
+    "dietary_restrictions": "饮食禁忌", "eat_out_freq": "外食频率",
+}
+
+
 def _field_label(field) -> str:
-    """回显/待确认标签：题面首个实义中文片段，取不到回退字段名。"""
-    keywords = intake_llm.question_keywords(field.question)
-    return keywords[0] if keywords else field.name
+    """回显/待确认标签：字段固定标签表（R-IL-69），缺表项回退字段名。"""
+    return _FIELD_LABELS.get(field.name, field.name)
 
 
 def _scan_question(items: list[dict]) -> str:
@@ -150,16 +175,64 @@ def _merge_scan_items(hits: list[intake_safety.ScanHit]
     return items, pain_only
 
 
-def _fit_reply(parts: list[str], shrink_idx: int | None = None) -> str:
-    """按 R-IL-49 顺序拼接采集回复；超长从后往前先截 side_answer
-    （shrink_idx 指向的部件），扫描确认问句/回采题/重置提示永不截断。"""
-    parts = [p for p in parts if p]
-    if shrink_idx is not None and shrink_idx < len(parts):
-        others = sum(len(p) for i, p in enumerate(parts) if i != shrink_idx)
-        budget = _INTAKE_REPLY_MAX - others - 2 * (len(parts) - 1)
-        if budget >= 0 and len(parts[shrink_idx]) > budget:
-            parts[shrink_idx] = parts[shrink_idx][:budget]
-    return "\n\n".join(parts)
+def _p(text: str, *, side: bool = False) -> tuple[str, str]:
+    """采集回复部件（v0.9 R-IL-70）：side=True 的副回答可截断；
+    固定部件（回显/确认问句/回采题/重置提示等）永不截断。"""
+    return ("side" if side else "fixed", text)
+
+
+def _fit_reply(parts: list[tuple[str, str]]) -> list[str]:
+    """按 R-IL-49 顺序拼装采集回复，返回 1..N 条消息（v0.9 R-IL-70/85）。
+
+    规则：仅 kind="side" 部件可截断；总长 ≤800（_INTAKE_REPLY_MAX）→
+    单条原样；超限时把 side 截到预算内（预算<0 = 固定部件合计已超
+    800，side 截无可截）；固定部件仍超 → side 整段回落固定话术，再按
+    顺序拆多条 assistant 消息（每条 ≤800；单部件本身超长也不截断）。
+    """
+    items = [(k, t) for k, t in parts if t]
+    if not items:
+        return [""]
+    sep = len("\n\n")
+
+    def total(ps: list[tuple[str, str]]) -> int:
+        return sum(len(t) for _, t in ps) + sep * (len(ps) - 1)
+
+    if total(items) <= _INTAKE_REPLY_MAX:
+        return ["\n\n".join(t for _, t in items)]
+    fixed_len = sum(len(t) for k, t in items if k == "fixed")
+    side_budget = _INTAKE_REPLY_MAX - fixed_len - sep * (len(items) - 1)
+    if side_budget >= 0:
+        fitted = [(k, t[:side_budget] if k == "side" and len(t) > side_budget
+                   else t) for k, t in items]
+        if total(fitted) <= _INTAKE_REPLY_MAX:
+            return ["\n\n".join(t for _, t in fitted)]
+    # 固定部件合计超 800：side 整段回落固定话术，仍超则拆多条消息
+    replaced = [(k, intake_llm.SIDE_ANSWER_FALLBACK if k == "side" else t)
+                for k, t in items]
+    messages: list[list[tuple[str, str]]] = []
+    current: list[tuple[str, str]] = []
+    for item in replaced:
+        if current and total(current + [item]) > _INTAKE_REPLY_MAX:
+            messages.append(current)
+            current = [item]
+        else:
+            current = current + [item]
+    messages.append(current)
+    return ["\n\n".join(t for _, t in m) for m in messages]
+
+
+def _side_parts(side_part: str, pain_wording: str,
+                scan_confirm_part: str) -> list[tuple[str, str]]:
+    """通用前置部件（R-IL-70 类型标记）：仅 side_part 可截断，疼痛安全
+    话术与扫描确认问句永不截断。"""
+    tagged: list[tuple[str, str]] = []
+    if side_part:
+        tagged.append(_p(side_part, side=True))
+    if pain_wording:
+        tagged.append(_p(pain_wording))
+    if scan_confirm_part:
+        tagged.append(_p(scan_confirm_part))
+    return tagged
 
 
 class _Cancelled(Exception):
@@ -356,14 +429,10 @@ class FitnessAgent:
             assert first is not None
             guide = ("已为你重置档案采集，之前的档案版本仍保留在历史记录中。"
                      "我们从第一个问题重新开始：")
-            reply = _fit_reply(
-                [guide, str(first[1]), intake_llm.RESET_HINT])
-            await self._run(repo.append_message, session_id, user_id,
-                            "assistant", reply, factory=self._factory)
-            events.append(TokenEvent(token=reply))
-            events.append(DoneEvent(finish_reason="intake_question",
-                                    trace_id=trace_id))
-            return events, None, None
+            return await self._emit_intake(
+                events, session_id, user_id,
+                [_p(guide), _p(str(first[1])), _p(intake_llm.RESET_HINT)],
+                trace_id)
 
         # ---- 第 1 步：确定性安全扫描（任何路径都执行，含 intake_llm=None，
         # 结果先入会话级缓冲——首轮状态机未建也有处可落，R-IL-45） ----
@@ -440,16 +509,12 @@ class FitnessAgent:
                     self._intake_llm, _FIELDS_BY_NAME[first[0]], [])
             else:
                 first_q = first[1]
-            reply = _fit_reply(
-                [scan_confirm_part, pain_wording, first_q,
-                 intake_llm.RESET_HINT])
             # R-2B-33：首问落 assistant 消息，对话历史完整可续
-            await self._run(repo.append_message, session_id, user_id,
-                            "assistant", reply, factory=self._factory)
-            events.append(TokenEvent(token=reply))
-            events.append(DoneEvent(finish_reason="intake_question",
-                                    trace_id=trace_id))
-            return events, None, None
+            return await self._emit_intake(
+                events, session_id, user_id,
+                [_p(scan_confirm_part), _p(pain_wording), _p(first_q),
+                 _p(intake_llm.RESET_HINT)],
+                trace_id)
 
         # ---- 第 2/3 步：LLM 提取管道（intake_llm=None → 零 LLM 严格解析） ----
         extract_result = None
@@ -458,8 +523,10 @@ class FitnessAgent:
         knowledge_items: list[dict] = []
         knowledge_keys: set[str] = set()
         if self._intake_llm is not None:
-            # R-IL-34/46：疑问词预筛后才检索（k=4），零补全调用
-            if (any(w in text for w in _INQUIRY_WORDS)
+            # R-IL-34/46：疑问词预筛后才检索（k=4），零补全调用；
+            # R-IL-76：元问题跳过检索（固定口径，不耗 search）
+            if not _is_meta_question(text) and (
+                    any(w in text for w in _INQUIRY_WORDS)
                     or "？" in text or "?" in text):
                 knowledge_hits = await self._search_knowledge(text)
                 (knowledge_blocks, citations,
@@ -536,29 +603,26 @@ class FitnessAgent:
 
         # ---- 采用集 A 非空（R-IL-31 定序） ----
         if adopted_echo:
-            reply_parts = [*adopted_echo]
+            tagged = [_p(x) for x in adopted_echo]
             if side_part:
-                reply_parts.append(side_part)
+                tagged.append(_p(side_part, side=True))
             if pain_wording:
-                reply_parts.append(pain_wording)
+                tagged.append(_p(pain_wording))
             if scan_confirm_part:
-                reply_parts.append(scan_confirm_part)
-            reply_parts.append(intake_llm.TRANSITION_SIDE if side_part
-                               else intake_llm.TRANSITION_ADOPTED)
+                tagged.append(_p(scan_confirm_part))
+            tagged.append(_p(intake_llm.TRANSITION_SIDE if side_part
+                               else intake_llm.TRANSITION_ADOPTED))
             if sm.next_question() is None:
                 # 提取采用可能直接收齐 → done 流程
                 return await self._finish_intake(
                     sm, user_id, session_id, key, trace_id,
-                    prefix=reply_parts)
-            reply_parts.append(
-                f"（继续采集：{sm.next_question()[1]}）")
+                    prefix=tagged)
+            tagged.append(_p(f"（继续采集：{sm.next_question()[1]}）"))
             if restate_part:
-                reply_parts.append(restate_part)
-            reply = _fit_reply(
-                [*reply_parts, intake_llm.RESET_HINT],
-                shrink_idx=1 if side_part else None)
-            return await self._emit_intake(events, session_id, user_id,
-                                           reply, trace_id)
+                tagged.append(_p(restate_part))
+            return await self._emit_intake(
+                events, session_id, user_id,
+                [*tagged, _p(intake_llm.RESET_HINT)], trace_id)
 
         # ---- A 为空：整条消息走严格解析 feed ----
         fed_field = sm.next_question()
@@ -566,8 +630,8 @@ class FitnessAgent:
         status, payload = sm.feed(text)
         if status == "done":
             self._prune_confirm_slots(key, sm)
-            prefix = [p for p in (side_part, pain_wording,
-                                  scan_confirm_part) if p]
+            prefix = _side_parts(side_part, pain_wording,
+                               scan_confirm_part)
             return await self._finish_intake(
                 sm, user_id, session_id, key, trace_id,
                 prefix=prefix or None)
@@ -575,18 +639,16 @@ class FitnessAgent:
             self._prune_confirm_slots(key, sm)
             if fed_name:
                 self._retry_counters.get(key, {}).pop(fed_name, None)
-            parts = [p for p in (side_part, pain_wording,
-                                 scan_confirm_part) if p]
-            parts.append(intake_llm.TRANSITION_SIDE if side_part
-                         else intake_llm.TRANSITION_CONTINUE)
-            parts.append(f"（继续采集：{payload}）")
+            tagged = _side_parts(side_part, pain_wording,
+                                 scan_confirm_part)
+            tagged.append(_p(intake_llm.TRANSITION_SIDE if side_part
+                             else intake_llm.TRANSITION_CONTINUE))
+            tagged.append(_p(f"（继续采集：{payload}）"))
             if restate_part:
-                parts.append(restate_part)
-            reply = _fit_reply(
-                [*parts, intake_llm.RESET_HINT],
-                shrink_idx=0 if side_part else None)
-            return await self._emit_intake(events, session_id, user_id,
-                                           reply, trace_id)
+                tagged.append(_p(restate_part))
+            return await self._emit_intake(
+                events, session_id, user_id,
+                [*tagged, _p(intake_llm.RESET_HINT)], trace_id)
         # parse_error → §9 模糊兜底（白名单字段）→ 仍失败友好重问
         cur_name, cur_question = sm.next_question()
         fuzzy_hit = intake.fuzzy_resolve(cur_name, text)
@@ -598,41 +660,43 @@ class FitnessAgent:
             self._retry_counters.get(key, {}).pop(cur_name, None)
             if status2 == "done":
                 return await self._finish_intake(
-                    sm, user_id, session_id, key, trace_id, prefix=[echo])
-            parts = [echo, *[p for p in (side_part, pain_wording,
-                                        scan_confirm_part) if p],
-                     intake_llm.TRANSITION_CONTINUE,
-                     f"（继续采集：{payload2}）"]
+                    sm, user_id, session_id, key, trace_id,
+                    prefix=[_p(echo)])
+            tagged = [_p(echo),
+                      *_side_parts(side_part, pain_wording,
+                                   scan_confirm_part),
+                      _p(intake_llm.TRANSITION_CONTINUE),
+                      _p(f"（继续采集：{payload2}）")]
             if restate_part:
-                parts.append(restate_part)
-            reply = _fit_reply([*parts, intake_llm.RESET_HINT],
-                               shrink_idx=1 if side_part else None)
-            return await self._emit_intake(events, session_id, user_id,
-                                           reply, trace_id)
+                tagged.append(_p(restate_part))
+            return await self._emit_intake(
+                events, session_id, user_id,
+                [*tagged, _p(intake_llm.RESET_HINT)], trace_id)
         # side_q 非空且 A 为空：先答后采，待采字段不变（§5 step 3）
         if extract_result and extract_result.side_q.strip():
-            parts = [p for p in (side_part, pain_wording,
-                                 scan_confirm_part) if p]
-            parts.extend([intake_llm.TRANSITION_SIDE,
-                          f"（回到刚才的问题：{cur_question}）"])
+            tagged = _side_parts(side_part, pain_wording,
+                                 scan_confirm_part)
+            tagged.extend([_p(intake_llm.TRANSITION_SIDE),
+                           _p(f"（回到刚才的问题：{cur_question}）")])
             if restate_part:
-                parts.append(restate_part)
-            reply = _fit_reply([*parts, intake_llm.RESET_HINT],
-                               shrink_idx=0 if side_part else None)
-            return await self._emit_intake(events, session_id, user_id,
-                                           reply, trace_id)
+                tagged.append(_p(restate_part))
+            return await self._emit_intake(
+                events, session_id, user_id,
+                [*tagged, _p(intake_llm.RESET_HINT)], trace_id)
         # 同字段重问计数（§10）：2 次未过 → 重置引导
         counters = self._retry_counters.setdefault(key, {})
         counters[cur_name] = counters.get(cur_name, 0) + 1
-        base = [p for p in (pain_wording, scan_confirm_part) if p]
+        tagged = [_p(p) for p in (pain_wording, scan_confirm_part) if p]
         if restate_part:
-            base.append(restate_part)  # §6.5：插话/误答不清槽，复述待确认项
+            # §6.5：插话/误答不清槽，复述待确认项
+            tagged.append(_p(restate_part))
         if counters[cur_name] >= 2:
-            base.append("同一问题连续两次未能处理。建议回复「重置」从头重新采集。")
-        base.append(str(payload))
-        reply = _fit_reply([*base, intake_llm.RESET_HINT])
-        return await self._emit_intake(events, session_id, user_id, reply,
-                                       trace_id, finish="intake_retry")
+            tagged.append(_p("同一问题连续两次未能处理。"
+                             "建议回复「重置」从头重新采集。"))
+        tagged.append(_p(str(payload)))
+        return await self._emit_intake(events, session_id, user_id,
+                                     [*tagged, _p(intake_llm.RESET_HINT)],
+                                     trace_id, finish="intake_retry")
 
     # ------------------------------------------------------------------
     # 采集伴随状态（设计 §6.4/§8.3/§10）
@@ -850,7 +914,8 @@ class FitnessAgent:
         # 确认入档可能直接收齐档案 → done 流程
         if sm.next_question() is None:
             return await self._finish_intake(
-                sm, user_id, session_id, key, trace_id, prefix=reply_parts)
+                sm, user_id, session_id, key, trace_id,
+                prefix=[_p(x) for x in reply_parts])
         reply_parts.append(intake_llm.TRANSITION_ADOPTED if adopted
                            else intake_llm.TRANSITION_CONTINUE)
         nq = sm.next_question()
@@ -860,18 +925,17 @@ class FitnessAgent:
         reply_parts.append(f"{prefix}{nq[1]}）")
         if state.slot is not None:
             reply_parts.append(state.slot["question"])
-        reply = _fit_reply([*reply_parts, intake_llm.RESET_HINT])
-        await self._run(repo.append_message, session_id, user_id,
-                        "assistant", reply, factory=self._factory)
-        events.append(TokenEvent(token=reply))
-        events.append(DoneEvent(finish_reason="intake_question",
-                                trace_id=trace_id))
-        return events, None, None
+        return await self._emit_intake(
+            events, session_id, user_id,
+            [_p(x) for x in reply_parts] + [_p(intake_llm.RESET_HINT)],
+            trace_id)
 
     async def _finish_intake(self, sm, user_id: int, session_id: int,
                              key: tuple[int, int], trace_id: str,
-                             prefix: list[str] | None = None):
-        """收齐后终检落库（§10 恢复流程 + §6.4 step 5 入档前复核）。"""
+                             prefix: list[tuple[str, str]] | None = None):
+        """收齐后终检落库（§10 恢复流程 + §6.4 step 5 入档前复核）。
+
+        prefix 为带部件类型的回复部件（_p 构造，R-IL-70）。"""
         events: list[AgentEvent] = []
         try:
             profile = Profile(**sm.answers)
@@ -894,14 +958,10 @@ class FitnessAgent:
             else:
                 tail = (f"{msg}（重新回答："
                         f"{_FIELDS_BY_NAME[field_name].question}）")
-            reply = _fit_reply([*(prefix or []), tail,
-                                intake_llm.RESET_HINT])
-            await self._run(repo.append_message, session_id, user_id,
-                            "assistant", reply, factory=self._factory)
-            events.append(TokenEvent(token=reply))
-            events.append(DoneEvent(finish_reason="intake_retry",
-                                    trace_id=trace_id))
-            return events, None, None
+            return await self._emit_intake(
+                events, session_id, user_id,
+                [*(prefix or []), _p(tail), _p(intake_llm.RESET_HINT)],
+                trace_id, finish="intake_retry")
         self._check_cancelled(key)
         # done 前复核（§6.4 step 5 + v0.9 R-IL-64，自述必入档不变式）：
         # 扫描确认未结案 → **不清槽**——原样复述确认问句，确认/取消后
@@ -909,19 +969,15 @@ class FitnessAgent:
         state = self._confirm_states.get(key)
         if state and state.slot is not None \
                 and state.slot["kind"] == "scan":
-            reply = _fit_reply(
-                [*(prefix or []), state.slot["question"],
-                 "完成档案前请先确认上面的健康信息"
-                 "（回复「确认」或「取消」）。", intake_llm.RESET_HINT])
-            await self._run(repo.append_message, session_id, user_id,
-                            "assistant", reply, factory=self._factory)
-            events.append(TokenEvent(token=reply))
-            events.append(DoneEvent(finish_reason="intake_question",
-                                    trace_id=trace_id))
-            return events, None, None
+            return await self._emit_intake(
+                events, session_id, user_id,
+                [*(prefix or []), _p(state.slot["question"]),
+                 _p("完成档案前请先确认上面的健康信息"
+                    "（回复「确认」或「取消」）。"),
+                 _p(intake_llm.RESET_HINT)],
+                trace_id)
         if prefix:
-            echo = "\n\n".join(p for p in prefix if p)
-            if echo:
+            for echo in _fit_reply(prefix):
                 await self._run(repo.append_message, session_id, user_id,
                                 "assistant", echo, factory=self._factory)
                 events.append(TokenEvent(token=echo))
@@ -938,6 +994,9 @@ class FitnessAgent:
                            knowledge_items, knowledge_keys) -> str:
         """side_q → side_answer（§6.2/6.3，R-IL-28/30/35/40/41）。"""
         side_q = extract_result.side_q.strip()
+        # 元问题固定口径（v0.9 R-IL-76）：不进健康门/检索/守卫/引用校验
+        if _is_meta_question(side_q):
+            return intake_llm.META_ANSWER
         # 健康敏感词门（R-IL-30/40）：不生成实质回答，固定安全引导+免责
         if intake_safety.scan(side_q):
             return (intake_llm.HEALTH_GATE_FALLBACK + "\n\n"
@@ -962,12 +1021,15 @@ class FitnessAgent:
         return stripped + "\n\n" + CANONICAL_DISCLAIMER
 
     async def _emit_intake(self, events: list[AgentEvent], session_id: int,
-                           user_id: int, reply: str, trace_id: str, *,
+                           user_id: int, parts: list[tuple[str, str]],
+                           trace_id: str, *,
                            finish: str = "intake_question"):
-        """采集回复统一出口：落 assistant 消息 → 气泡 → done。"""
-        await self._run(repo.append_message, session_id, user_id,
-                        "assistant", reply, factory=self._factory)
-        events.append(TokenEvent(token=reply))
+        """采集回复统一出口（R-IL-70/85）：部件拼装（可能拆多条消息）
+        → 逐条落 assistant 消息 → 气泡 → done。"""
+        for msg in _fit_reply(parts):
+            await self._run(repo.append_message, session_id, user_id,
+                            "assistant", msg, factory=self._factory)
+            events.append(TokenEvent(token=msg))
         events.append(DoneEvent(finish_reason=finish, trace_id=trace_id))
         return events, None, None
 
