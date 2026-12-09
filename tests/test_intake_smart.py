@@ -255,6 +255,22 @@ class TestExtractContract(unittest.TestCase):
         with self.assertRaises(asyncio.CancelledError):
             self.run_extract(Cancels())
 
+    def test_p2_77_degradation_logs_trace_id(self):
+        # R-IL-77：extract/phrase 降级日志带 trace_id，可追踪
+        async def go_extract():
+            return await extract(_BoomLLM(), "msg", list(INTAKE_FIELDS),
+                                 None, trace_id="trace-p2-77")
+        with self.assertLogs("agent.intake_llm", level="WARNING") as cm:
+            asyncio.run(go_extract())
+        self.assertTrue(any("trace-p2-77" in m for m in cm.output))
+
+        async def go():
+            return await phrase(_BoomLLM(), _BY_NAME["sex"], [],
+                                trace_id="trace-p2-77")
+        with self.assertLogs("agent.intake_llm", level="WARNING") as cm2:
+            asyncio.run(go())
+        self.assertTrue(any("trace-p2-77" in m for m in cm2.output))
+
 
 class TestPhraseGate(unittest.TestCase):
     def test_gate_requires_question_mark_and_keyword(self):
@@ -770,6 +786,26 @@ class TestSmartIntakePipeline(AgentBase):
         self.assertIn("这些问题用于评估你的健康状况，确保训练计划安全。",
                       token)
         self.assertNotIn("随意生成的回答", token)  # 不走模型生成
+
+    def test_p2_77_scan_log_debug_only(self):
+        # R-IL-77：安全扫描完成日志降 debug，INFO 级不再刷
+        from unittest import mock
+        from agent import intake_safety
+        with mock.patch.object(intake_safety.logger, "info") as m_info, \
+                mock.patch.object(intake_safety.logger, "debug") as m_debug:
+            intake_safety.scan("我有高血压")
+        m_info.assert_not_called()
+        m_debug.assert_called()
+
+    def test_p2_79_injury_synonyms_parse_directly(self):
+        # R-IL-79：伤病口语同义经严格 parser 直接入档（不靠扫描兜底）；
+        # 未列入拍板同义词的（"手腕"）仍走枚举重问
+        from agent.intake import _ParseError, _parse_injuries
+        self.assertEqual(_parse_injuries("膝盖、背部"), ["膝", "腰"])
+        self.assertEqual(_parse_injuries("颈椎、肩膀"), ["肩颈"])
+        self.assertEqual(_parse_injuries("膝、膝盖、腰"), ["膝", "腰"])  # 去重
+        with self.assertRaises(_ParseError):
+            _parse_injuries("手腕")
 
 
 if __name__ == "__main__":

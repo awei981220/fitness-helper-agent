@@ -17,8 +17,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from tools.profile import (
     Profile, validate_profile, validate_profile_fields, check_safety_redline,
     goal_to_calc_params, profile_to_dict, profile_from_dict,
-    normalize_diseases, upcast_profile, PROFILE_SCHEMA_VERSION,
-    DISEASE_SYNONYMS,
+    normalize_diseases, normalize_injuries, upcast_profile,
+    PROFILE_SCHEMA_VERSION, DISEASE_SYNONYMS,
 )
 
 
@@ -140,6 +140,36 @@ class TestDiseaseSynonyms(unittest.TestCase):
     def test_synonym_table_covers_each_standard(self):
         for standard, variants in DISEASE_SYNONYMS.items():
             self.assertIn(standard, variants)
+
+    def test_diseases_dedup_preserves_order(self):
+        # R-IL-79：归一后去重保序（"高血压病"+"高血压" → 单条"高血压"）
+        self.assertEqual(normalize_diseases(["高血压病", "高血压"]),
+                         ["高血压"])
+        self.assertEqual(normalize_diseases(["糖尿病", "冠心病", "血糖高"]),
+                         ["糖尿病", "心脏病"])
+
+
+class TestInjurySynonyms(unittest.TestCase):
+    """R-IL-79：伤病口语同义归一（拍板范围：膝盖/腰/背部/颈椎/肩膀）。"""
+
+    def test_variants_normalize(self):
+        self.assertEqual(normalize_injuries(["膝盖"]), ["膝"])
+        self.assertEqual(normalize_injuries(["膝关节"]), ["膝"])
+        self.assertEqual(normalize_injuries(["背部"]), ["腰"])
+        self.assertEqual(normalize_injuries(["颈椎", "肩膀"]), ["肩颈"])
+        self.assertEqual(normalize_injuries(["无"]), ["无"])
+
+    def test_dedup_preserves_order(self):
+        self.assertEqual(normalize_injuries(["膝", "膝盖", "腰"]),
+                         ["膝", "腰"])
+
+    def test_unlisted_words_still_rejected(self):
+        # 未列入拍板同义词的（"手腕"）归一后仍无法识别 → 校验响亮拒绝
+        errors = validate_profile_fields(make_good_profile(injuries=["手腕"]))
+        self.assertTrue(any("无法识别的伤病部位" in e[1] for e in errors))
+        # 拍板同义词通过校验（不报错）
+        errors = validate_profile_fields(make_good_profile(injuries=["膝盖"]))
+        self.assertFalse(any(e[0] == "injuries" for e in errors))
 
     def test_variant_triggers_same_redline(self):
         """变体疾病名与标准名命中同一红线（验收：变体疾病名触发红线）。"""

@@ -29,6 +29,7 @@ from typing import Any, Callable
 from tools.profile import (
     VALID_ACTIVITY, VALID_DISEASES, VALID_EAT_OUT, VALID_ENVIRONMENTS,
     VALID_EXPERIENCE, VALID_GOALS, VALID_INJURIES, normalize_diseases,
+    normalize_injuries,
 )
 
 ParseResult = tuple[str, Any]  # ("ok", value) / ("error", 提示文案)
@@ -125,16 +126,18 @@ def _parse_diseases(raw: str) -> list:
 
 
 def _parse_injuries(raw: str) -> list:
-    """伤病解析：切分 → 枚举校验（存标准值，未知名称当场重问）。"""
+    """伤病解析：切分 → 同义归一（R-IL-79，"膝盖"→"膝"直接入档，不靠
+    扫描兜底）→ 枚举校验（存标准值，未知名称当场重问）。"""
     parts = _split_list(raw)
     if not parts:
         raise _ParseError("伤病请至少选择一项")
-    for name in parts:
+    norm = normalize_injuries(parts)
+    for name in norm:
         if name not in VALID_INJURIES:
             raise _ParseError(
                 f"伤病请从以下选择：{' / '.join(VALID_INJURIES)}"
                 "（多项用、分隔）")
-    return parts
+    return norm
 
 
 def _parse_medications(raw: str) -> str | None:

@@ -49,6 +49,13 @@ VALID_DISEASES = ["无", "高血压", "糖尿病", "心脏病", "其他"]
 
 # 2A/B2-5 item 6：伤病枚举（驱动动作替代/退阶提示）
 VALID_INJURIES = ["无", "膝", "腰", "肩颈", "其他"]
+# R-IL-79：伤病口语同义 → 枚举标准值（拍板范围：膝盖/腰/背部/颈椎/肩膀；
+# 未列入的词（如"手腕"）仍走枚举重问，"其他"兜底由用户显式选择）
+INJURY_SYNONYMS = {
+    "膝": ("膝盖", "膝关节"),
+    "腰": ("腰部", "背部", "后背"),
+    "肩颈": ("颈椎", "肩膀", "肩部"),
+}
 INJURY_CAUTIONS = {
     "膝": "膝部伤病：深蹲/箭步蹲等膝关节高负荷动作需替换或降阶",
     "腰": "腰部伤病：硬拉/俯身划船等髋铰链动作需降低负荷或替换",
@@ -122,7 +129,7 @@ class Profile:
 
 def normalize_diseases(raw: list) -> list:
     """疾病名归一：变体/同义词映射到枚举标准名；无法识别的名称原样保留
-    （由 validate_profile 拒绝，响亮失败）。"""
+    （由 validate_profile 拒绝，响亮失败）。去重保序（R-IL-79）。"""
     normalized = []
     for name in raw:
         hit = name
@@ -131,7 +138,21 @@ def normalize_diseases(raw: list) -> list:
                 hit = standard
                 break
         normalized.append(hit)
-    return normalized
+    return list(dict.fromkeys(normalized))
+
+
+def normalize_injuries(raw: list) -> list:
+    """伤病部位归一（R-IL-79）：口语同义映射到枚举标准值；无法识别原样
+    保留（由 validate_profile_fields 响亮拒绝）。去重保序。"""
+    normalized = []
+    for name in raw:
+        hit = name
+        for standard, variants in INJURY_SYNONYMS.items():
+            if name in variants:
+                hit = standard
+                break
+        normalized.append(hit)
+    return list(dict.fromkeys(normalized))
 
 
 # ---------------------------------------------------------------------------
@@ -178,7 +199,7 @@ def validate_profile_fields(p: Profile) -> list[tuple[str, str]]:
             fields.append(("diseases",
                            f"无法识别的疾病名称: {name!r}（请在枚举 "
                            f"{VALID_DISEASES} 内选择）"))
-    for name in p.injuries:
+    for name in normalize_injuries(p.injuries):
         if name not in VALID_INJURIES:
             fields.append(("injuries",
                            f"无法识别的伤病部位: {name!r}（请在枚举 "
