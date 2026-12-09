@@ -165,8 +165,11 @@ export default function ChatPage() {
         void loadSessions();
       },
       onError: (err) => {
-        // 传输层失败同样落 assistant 气泡收口（固定文案 + trace_id 小字），
-        // 避免空转圈气泡让用户误以为仍在等待
+        // 传输层失败同样落 assistant 气泡收口（固定文案），避免空转圈
+        // 气泡让用户误以为仍在等待；原始错误只进控制台（R-IL-75），
+        // 传输层错误无真实 trace_id，trace 位留空（SSE 事件路径带真实
+        // trace_id，不受影响）
+        console.error("[chat] stream error", err);
         setStreaming(false);
         setError(errorText(undefined));
         setMessages((prev) => {
@@ -175,7 +178,6 @@ export default function ChatPage() {
           if (last?.streaming) {
             next[next.length - 1] = {
               ...last, text: errorText(undefined), streaming: false,
-              activity: [...last.activity, `trace_id: ${err.message}`],
             };
           }
           return next;
