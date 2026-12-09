@@ -147,10 +147,12 @@ async def extract(llm: LLMPort,
                   text: str,
                   pending_fields: list[IntakeField],
                   knowledge_blocks: list[str] | None = None,
+                  *, trace_id: str | None = None,
                   ) -> ExtractResult | None:
     """抽取一轮采集消息。失败（含非 JSON/结构非法/LLM 错误）返回 None。
 
-    每轮至多 1 次 LLM 调用；CancelledError 放行，其余异常静默降级。
+    每轮至多 1 次 LLM 调用；CancelledError 放行，其余异常静默降级
+    （降级日志记 trace_id，R-IL-77）。
     """
     if not pending_fields:
         return ExtractResult()
@@ -171,7 +173,8 @@ async def extract(llm: LLMPort,
     except asyncio.CancelledError:
         raise
     except Exception as e:  # LLMError 与非 JSON/结构非法统一静默降级（§7）
-        logger.warning("extract 降级：%s", type(e).__name__)
+        logger.warning("extract 降级：%s（trace_id=%s）",
+                       type(e).__name__, trace_id)
         return None
     if not isinstance(payload, dict):
         return None
@@ -262,8 +265,10 @@ def phrase_gate_passes(output: str, keywords: list[str]) -> bool:
 async def phrase(llm: LLMPort,
                  next_field: IntakeField,
                  collected_labels: list[str] | None = None,
+                 *, trace_id: str | None = None,
                  ) -> str:
-    """生成首问自然文案；任何失败/闸门不通过 → 回落固定题目。"""
+    """生成首问自然文案；任何失败/闸门不通过 → 回落固定题目
+    （降级日志记 trace_id，R-IL-77）。"""
     keywords = question_keywords(next_field.name, next_field.question)
     system = _PHRASE_SYSTEM.format(
         name=next_field.name,
@@ -279,7 +284,8 @@ async def phrase(llm: LLMPort,
     except asyncio.CancelledError:
         raise
     except Exception as e:
-        logger.warning("phrase 降级：%s", type(e).__name__)
+        logger.warning("phrase 降级：%s（trace_id=%s）",
+                       type(e).__name__, trace_id)
         return next_field.question
     output = raw.strip()
     if not output or len(output) > PHRASE_MAX_CHARS:

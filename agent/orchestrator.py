@@ -506,7 +506,8 @@ class FitnessAgent:
             # 常驻重置提示
             if self._intake_llm is not None:
                 first_q = await intake_llm.phrase(
-                    self._intake_llm, _FIELDS_BY_NAME[first[0]], [])
+                    self._intake_llm, _FIELDS_BY_NAME[first[0]], [],
+                    trace_id=trace_id)
             else:
                 first_q = first[1]
             # R-2B-33：首问落 assistant 消息，对话历史完整可续
@@ -538,7 +539,7 @@ class FitnessAgent:
                               if f.name not in sm.answers]
             extract_result = await intake_llm.extract(
                 self._intake_llm, text, pending_fields,
-                knowledge_blocks or None)
+                knowledge_blocks or None, trace_id=trace_id)
             self._check_cancelled(key)
 
         # 逐字段独立判定（R-IL-17）：本地解析 + evidence 强度 + 关联校验

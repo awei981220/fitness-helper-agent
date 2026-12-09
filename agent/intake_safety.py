@@ -161,7 +161,9 @@ def scan(text: str) -> list[ScanHit]:
         seen.add(key)
         unique.append(hit)
 
-    logger.info(
+    # R-IL-77：完成日志降 debug——每条消息一条 INFO 扫描日志太吵；
+    # 仍只记类别计数，不记命中词（健康隐私最小化）
+    logger.debug(
         "安全扫描完成：%d 分句，确认 %d 项（diseases=%d pregnancy=%d "
         "ed_binge=%d ed_distress=%d injuries=%d pain=%d）",
         len(sentences),
