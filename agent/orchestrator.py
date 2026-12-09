@@ -747,8 +747,13 @@ class FitnessAgent:
         if state.queue is None:
             state.queue = state.slot
         else:
-            logger.warning("value 排队槽已满，保留先到项（field=%s）",
+            # 防御分支（正常流中 queue 非空时 slot 必为 scan，到不了这里）：
+            # 保留当前确认位 slot 中的先到项，丢弃排队槽中的后到项
+            logger.warning("value 排队槽已满，丢弃后到项（field=%s），"
+                           "保留先到项（field=%s）",
+                           state.queue.get("field"),
                            state.slot.get("field"))
+            state.queue = state.slot
         state.slot = {"kind": "scan", "items": items,
                       "question": _scan_question(items)}
         return True

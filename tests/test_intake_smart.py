@@ -722,20 +722,25 @@ class TestSmartIntakePipeline(AgentBase):
         self.assertIn("体重或进食感到困扰", token)
 
     def test_p2_71_scan_insert_full_queue_keeps_first_value(self):
-        # R-IL-71：value 槽被占且队列已满时 scan 插队——保留队列先到项，
-        # 当前（后到）value 被丢弃
+        # R-IL-71：value 槽被占且排队槽已满时 scan 插队——保留当前确认位
+        # （slot，先到项）value，丢弃排队槽中的后到项，日志与行为一致。
+        # 注意：正常流中 queue 非空时 slot 必为 scan（queue 只在 slot 为
+        # scan 时承接新 value；_offer_value_confirm 遇 value 槽被占直接
+        # 丢弃后到项），故 slot=value 且 queue 非空只能直接构造，本用例
+        # 钉住的是防御分支语义。
         agent = self.make_agent(ScriptedLLM(), ScriptedLLM())
         key = (self.uid, self.sid)
         state = agent._state(key)
         state.slot = {"kind": "value", "field": "environment",
-                      "value": "在家练", "question": "q-later"}
+                      "value": "在家练", "question": "q-first"}
         state.queue = {"kind": "value", "field": "primary_goal",
-                       "value": "增肌", "question": "q-first"}
+                       "value": "增肌", "question": "q-later"}
         touched = agent._offer_scan(key, [{"category": "diseases",
                                            "values": ["高血压"]}])
         self.assertTrue(touched)
         self.assertEqual(state.slot["kind"], "scan")
-        self.assertEqual(state.queue["field"], "primary_goal")  # 先到项保留
+        self.assertEqual(state.queue["field"], "environment")  # 先到项保留
+        self.assertEqual(state.queue["value"], "在家练")
 
     def test_p2_71_scan_two_values_fifo_across_turns(self):
         # 轮序：value1(environment) 进槽 → scan 插队（queue=value1）→
