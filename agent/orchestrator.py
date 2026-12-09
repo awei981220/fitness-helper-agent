@@ -61,7 +61,8 @@ _REFUSAL_GUIDE = ("暂时无法生成合规的回复，请稍后重试或联系�
 _INTAKE_REPLY_MAX = 800  # R-IL-61：单条采集回复总长上限
 _INQUIRY_WORDS = ("吗", "么", "呢", "好不好", "行不行", "要不要", "能不能",
                   "可不可以", "可以吗", "安全吗", "为什么", "怎么", "如何", "咋")
-_SCAN_MERGE_CAP = 4  # §6.4 step 2：合并后确认项上限（每类一项）
+_SCAN_MERGE_CAP = 5  # §6.4 step 2：合并后确认项上限（每类一项，
+# v0.9 R-IL-72：ED 拆 binge/distress 两类后共 5 类，cap 同步 4→5）
 
 # scan 槽词表（R-IL-55 + v0.9 R-IL-62 修订）：去掉 是/否——"否"首先是
 # 孕产/ED 采集题的合法答案，不能被 scan 槽吞掉
@@ -123,7 +124,7 @@ def _scan_question(items: list[dict]) -> str:
 
 def _merge_scan_items(hits: list[intake_safety.ScanHit]
                       ) -> tuple[list[dict], bool]:
-    """扫描命中按类别合并为确认项（§6.4 step 2），上限 4 类。
+    """扫描命中按类别合并为确认项（§6.4 step 2），上限 5 类。
 
     返回 (确认项, pain_only)：疼痛不单独确认——与伤病部位同现时随
     injuries 入档；单独出现仅触发安全话术（不入档、不进确认槽）。
@@ -427,16 +428,11 @@ class FitnessAgent:
             self._intakes[key] = sm
             first = sm.next_question()
             if first is None:
-                # R-2B-33：字段齐全但校验未过——给可修复引导而非 500
-                guide = ("档案信息校验未通过，请检查已填写的健康信息后"
-                         "重新输入，或回复「重置」从头重新采集。")
-                reply = _fit_reply([guide, intake_llm.RESET_HINT])
-                await self._run(repo.append_message, session_id, user_id,
-                                "assistant", reply, factory=self._factory)
-                events.append(TokenEvent(token=reply))
-                events.append(DoneEvent(finish_reason="intake_retry",
-                                        trace_id=trace_id))
-                return events, None, None
+                # R-2B-33 + v0.9 R-IL-68：字段齐全但校验未过——复用
+                # _finish_intake 恢复流程（定位首个问题字段并复述重问），
+                # 不再走"请检查…"通用引导
+                return await self._finish_intake(
+                    sm, user_id, session_id, key, trace_id)
             # 首轮拼接顺序（R-IL-54）：扫描确认问句 → 首问 phrase 文案 →
             # 常驻重置提示
             if self._intake_llm is not None:

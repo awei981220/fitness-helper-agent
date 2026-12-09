@@ -15,7 +15,7 @@ import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from tools.profile import (
-    Profile, validate_profile, check_safety_redline,
+    Profile, validate_profile, validate_profile_fields, check_safety_redline,
     goal_to_calc_params, profile_to_dict, profile_from_dict,
     normalize_diseases, upcast_profile, PROFILE_SCHEMA_VERSION,
     DISEASE_SYNONYMS,
@@ -85,6 +85,23 @@ class TestHealthScreeningRequired(unittest.TestCase):
         self.assertTrue(any("ED" in e for e in errors))
         errors = validate_profile(make_good_profile(ed_binge_purge=None))
         self.assertTrue(any("ED" in e for e in errors))
+
+    def test_ed_both_none_merged_single_message(self):
+        # R-IL-73：两个 ED 字段均 None → 合并为一条（与旧 validate_profile
+        # 单条口径一致），字段名取 ed_weight_distress（恢复流程定位重问）
+        errors = validate_profile_fields(
+            make_good_profile(ed_weight_distress=None, ed_binge_purge=None))
+        ed_errors = [e for e in errors if "ED" in e[1]]
+        self.assertEqual(len(ed_errors), 1)
+        self.assertEqual(ed_errors[0][0], "ed_weight_distress")
+
+    def test_ed_single_none_targets_unanswered_field(self):
+        # 仅一个 None 时字段名取实际未答者
+        errors = validate_profile_fields(
+            make_good_profile(ed_weight_distress=False, ed_binge_purge=None))
+        ed_errors = [e for e in errors if "ED" in e[1]]
+        self.assertEqual(len(ed_errors), 1)
+        self.assertEqual(ed_errors[0][0], "ed_binge_purge")
 
     def test_unknown_disease_rejected(self):
         errors = validate_profile(make_good_profile(diseases=["哮喘"]))

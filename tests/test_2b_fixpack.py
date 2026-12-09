@@ -507,7 +507,9 @@ class TestIntakeFirstQuestion(FixpackTestBase):
         self.assertEqual([m["role"] for m in msgs], ["user", "assistant"])
         self.assertIn("男/女", msgs[1]["content"])  # 首问已入历史
 
-    def test_all_fields_invalid_gives_retry_guide(self):
+    def test_all_fields_invalid_recovers_via_finish_intake(self):
+        # R-2B-33 + v0.9 R-IL-68：齐全但非法 → 复用 _finish_intake 恢复
+        # 流程（定位首个问题字段并复述重问），不再走通用引导
         uid = repo.create_user("alice", "h")
         sid = repo.create_session(uid)
         repo.save_profile(uid, _valid_profile_dict(sex="男"))  # 齐全但非法
@@ -517,8 +519,9 @@ class TestIntakeFirstQuestion(FixpackTestBase):
                              for e in events))
         dones = [e for e in events if getattr(e, "finish_reason", None)]
         self.assertEqual(dones[-1].finish_reason, "intake_retry")
-        self.assertIn("校验未通过", "".join(
-            getattr(e, "token", "") for e in events))
+        text = "".join(getattr(e, "token", "") for e in events)
+        self.assertIn("重新回答：您的生理性别（男/女）？", text)  # 字段级重问
+        self.assertNotIn("请检查已填写的健康信息", text)  # 通用引导已移除
 
 
 class TestSnapshotRecentTrend(FixpackTestBase):

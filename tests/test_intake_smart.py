@@ -605,6 +605,75 @@ class TestSmartIntakePipeline(AgentBase):
         token = self.last_token(events)
         self.assertIn("待确认：训练环境=在家练", token)
 
+    # ------------------------------------------------------------------
+    # P2 技术债批 A（2026-12-09 方案）：R-IL-68/71/72
+    # ------------------------------------------------------------------
+
+    def test_p2_72_five_scan_categories_merged(self):
+        # R-IL-72：五类同句各占一项（diseases/injuries/pregnancy/
+        # ed_binge/ed_distress），cap=5 不丢类
+        intake = ScriptedLLM()
+        intake.push("在开始之前，想先了解一下您的生理性别，方便吗？")
+        for _ in range(4):
+            intake.push(_extract_json())
+        agent = self.make_agent(ScriptedLLM(), intake)
+        self.run_agent(agent, "开始")
+        events = self.run_agent(
+            agent, "我有高血压，膝盖有旧伤，还在孕期，经常暴食，最近体重焦虑")
+        token = self.last_token(events)
+        self.assertIn("你提到了高血压", token)
+        self.assertIn("膝部有伤病情况", token)
+        self.assertIn("你提到了孕产相关情况", token)
+        self.assertIn("暴食或催吐", token)
+        self.assertIn("体重或进食感到困扰", token)
+
+    def test_p2_71_scan_insert_full_queue_keeps_first_value(self):
+        # R-IL-71：value 槽被占且队列已满时 scan 插队——保留队列先到项，
+        # 当前（后到）value 被丢弃
+        agent = self.make_agent(ScriptedLLM(), ScriptedLLM())
+        key = (self.uid, self.sid)
+        state = agent._state(key)
+        state.slot = {"kind": "value", "field": "environment",
+                      "value": "在家练", "question": "q-later"}
+        state.queue = {"kind": "value", "field": "primary_goal",
+                       "value": "增肌", "question": "q-first"}
+        touched = agent._offer_scan(key, [{"category": "diseases",
+                                           "values": ["高血压"]}])
+        self.assertTrue(touched)
+        self.assertEqual(state.slot["kind"], "scan")
+        self.assertEqual(state.queue["field"], "primary_goal")  # 先到项保留
+
+    def test_p2_71_scan_two_values_fifo_across_turns(self):
+        # 轮序：value1(environment) 进槽 → scan 插队（queue=value1）→
+        # value2(期望周期) 到后被弃 → scan 确认后 value1 复位复述
+        intake = ScriptedLLM()
+        intake.push("在开始之前，想先了解一下您的生理性别，方便吗？")
+        intake.push(_extract_json(
+            {"environment": {"value": "在家练", "evidence": "在家练"}}))
+        intake.push(_extract_json())  # 自述高血压轮的 extract
+        agent = self.make_agent(ScriptedLLM(), intake)
+        self.run_agent(agent, "开始")
+        events = self.run_agent(agent, "我平时在家练")
+        self.assertIn("待确认：训练环境=在家练", self.last_token(events))
+        events = self.run_agent(agent, "我爸有高血压，我也有")
+        self.assertIn("你提到了高血压", self.last_token(events))
+        # extract 推断期望周期=半年（parser 拒收 + evidence 支撑）→
+        # 队列已满（environment 先到）→ 后到项丢弃，scan 槽保留复述
+        intake.push(_extract_json(
+            {"goal_horizon_weeks": {"value": "半年", "evidence": "半年"}}))
+        events = self.run_agent(agent, "大概半年吧")
+        token = self.last_token(events)
+        self.assertNotIn("待确认：期望周期=半年", token)
+        self.assertIn("你提到了高血压", token)  # scan 槽保留复述
+        state = agent._confirm_states[(self.uid, self.sid)]
+        self.assertEqual(state.slot["kind"], "scan")
+        self.assertEqual(state.queue["field"], "environment")  # 先到项
+        # scan 确认入档 → value1 复位到槽位复述
+        events = self.run_agent(agent, "确认")
+        token = self.last_token(events)
+        self.assertIn("已记录：基础疾病=高血压", token)
+        self.assertIn("待确认：训练环境=在家练", token)
+
 
 if __name__ == "__main__":
     unittest.main()

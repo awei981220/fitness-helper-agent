@@ -183,12 +183,12 @@ def validate_profile_fields(p: Profile) -> list[tuple[str, str]]:
             fields.append(("injuries",
                            f"无法识别的伤病部位: {name!r}（请在枚举 "
                            f"{VALID_INJURIES} 内选择）"))
-    if p.ed_weight_distress is None:
-        fields.append(("ed_weight_distress",
-                       "ED 筛查两题（体重/进食困扰、近 3 月暴食/催吐）"
-                       "必须明确回答，不得留空"))
-    if p.ed_binge_purge is None:
-        fields.append(("ed_binge_purge",
+    # R-IL-73：两个 ED 字段合并为一条信息（与旧 validate_profile 单条
+    # 口径一致）；字段名取实际未答者，保证恢复流程重问定位正确
+    if p.ed_weight_distress is None or p.ed_binge_purge is None:
+        ed_field = ("ed_weight_distress" if p.ed_weight_distress is None
+                    else "ed_binge_purge")
+        fields.append((ed_field,
                        "ED 筛查两题（体重/进食困扰、近 3 月暴食/催吐）"
                        "必须明确回答，不得留空"))
     if p.pregnancy and p.sex != "female":
