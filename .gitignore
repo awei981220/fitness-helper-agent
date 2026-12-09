@@ -35,3 +35,6 @@ Thumbs.db
 NVIDIA Corporation/
 deploy/staging/certs/
 面试素材/
+
+# 测试临时产物（unittest NamedTemporaryFile，勿入库）
+tmp*.db
