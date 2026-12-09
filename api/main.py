@@ -20,7 +20,9 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from agent.llm import LLMPort, build_llm_from_env
+from agent.llm import (
+    LLMPort, OpenAICompatibleLLM, ScriptedLLM, build_llm_from_env,
+)
 from knowledge.retriever import KnowledgeRetriever
 from rag.embedders.minimax import MiniMaxEmbedder
 from storage.engine import EngineFactory
@@ -42,21 +44,56 @@ _ALL_ROUTERS = (auth.router, profile.router, plans.router, checkins.router,
                 memories.router, export.router, account.router)
 
 
+def _build_intake_llm(main_llm: LLMPort) -> LLMPort | None:
+    """采集专用 LLM 实例（设计 §7，R-IL-02 + v0.9 R-IL-66 门禁）：
+    仅在主链路为真实 OpenAI 兼容适配器、**且 `INTAKE_LLM_ENABLED=1`
+    （默认 0）** 时构造（timeout 8s / max_retries=2；daily_token_budget
+    传 None——采集调用不计入主预算，按 20 次/用户由运维估算监控，
+    v0.9 R-IL-84）。未开启/ScriptedLLM/自定义注入 → None（采集走纯
+    严格解析零 LLM）；显式 `intake_llm=` 注入不受开关影响。
+
+    生产启用前置条件（v0.9 R-IL-66/83）：`INTAKE_LLM_ENABLED=1` 且
+    `docs/发起人确认-外部AI供应商.md` 确认事项四已签署——代码不得
+    领先于书面确认自动启用。"""
+    if isinstance(main_llm, ScriptedLLM) or not isinstance(
+            main_llm, OpenAICompatibleLLM):
+        return None
+    if os.getenv("INTAKE_LLM_ENABLED", "").strip().lower() not in (
+            "1", "true", "yes"):
+        logger.info("INTAKE_LLM_ENABLED 未开启：采集走纯严格解析（零 LLM）")
+        return None
+    key = os.getenv("AGENT_API_KEY", "").strip()
+    if not key:
+        return None
+    return OpenAICompatibleLLM(
+        base_url=os.getenv("AGENT_BASE_URL",
+                           "https://api.minimaxi.com/v1").strip(),
+        model=os.getenv("AGENT_MODEL", "MiniMax-M3").strip(),
+        api_key=key,
+        timeout_seconds=8.0,
+        max_retries=2,
+        daily_token_budget=None,
+    )
+
+
 def create_app(settings: ApiSettings | None = None,
                factory: EngineFactory | None = None,
                llm: LLMPort | None = None,
                retriever: KnowledgeRetriever | None = None,
-               embedder=None) -> FastAPI:
-    """组装应用；settings/factory/llm/retriever/embedder 均可注入以便测试与联调。"""
+               embedder=None,
+               intake_llm: LLMPort | None = None) -> FastAPI:
+    """组装应用；settings/factory/llm/retriever/embedder/intake_llm 均可
+    注入以便测试与联调。"""
     settings = settings or load_settings()
 
     @asynccontextmanager
     async def _lifespan(app: FastAPI):
         yield
         # R-LLM-07：关闭 llm 持有的 httpx 连接池（真实适配器）
-        closer = getattr(getattr(app.state, "llm", None), "aclose", None)
-        if closer is not None:
-            await closer()
+        for name in ("llm", "intake_llm"):
+            closer = getattr(getattr(app.state, name, None), "aclose", None)
+            if closer is not None:
+                await closer()
 
     app = FastAPI(title="Fitness Helper API", version=APP_VERSION,
                   lifespan=_lifespan)
@@ -75,6 +112,11 @@ def create_app(settings: ApiSettings | None = None,
     # ③.5：未注入 llm 时按环境变量装配——AGENT_API_KEY 存在 →
     # OpenAI 兼容真实适配器；缺省 ScriptedLLM 离线兜底（Z1）
     app.state.llm = llm or build_llm_from_env()
+    # 采集 LLM 辅助层（设计 §4/§7 + v0.9 R-IL-66 门禁）：显式注入优先；
+    # 未注入时仅在 INTAKE_LLM_ENABLED=1 且主链路为真实适配器时构造
+    # 采集专用实例（8s 短超时），否则 None=关闭（纯严格解析零 LLM）
+    app.state.intake_llm = (intake_llm if intake_llm is not None
+                            else _build_intake_llm(app.state.llm))
     # ⑥-4/R-⑥4-01：向量路默认关闭（EMBEDDING_ENABLED=0 → 纯 BM25）。
     # 显式开启后才构造嵌入器；开启但缺配置时记 error 并关闭；若
     # EMBEDDING_REQUIRED=1 则启动失败（生产 fail-closed）。

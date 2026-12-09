@@ -17,8 +17,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import uuid
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from typing import AsyncIterator, Protocol
 
 from memory.manager import (
@@ -30,15 +31,16 @@ from tools.metabolism import calc_bmi, calc_macros, calc_tdee
 from tools.profile import (
     PROFILE_SCHEMA_VERSION, Profile, goal_to_calc_params,
     profile_from_dict, profile_to_dict, validate_profile,
+    validate_profile_fields,
 )
 
-from agent import guard, plan_builder, safety
+from agent import guard, intake, intake_llm, intake_safety, plan_builder, safety
 from agent.context import assemble
 from agent.events import (
     AgentEvent, CancelledEvent, DoneEvent, ErrorEvent, MemoryCandidateEvent,
     TokenEvent, ToolResultEvent, ToolStartEvent,
 )
-from agent.intake import IntakeStateMachine
+from agent.intake import INTAKE_FIELDS, IntakeStateMachine
 from agent.llm import (
     LLMAuthenticationError, LLMBudgetExceededError, LLMPort,
     LLMRateLimitedError, LLMUnavailableError,
@@ -55,6 +57,109 @@ logger = logging.getLogger(__name__)
 # B2-6 item 3：记忆注入的防御说明随块下发
 _REFUSAL_GUIDE = ("暂时无法生成合规的回复，请稍后重试或联系支持。")
 
+# ---------------- 采集智能化（设计 2026-12-09 定稿 v0.8） ----------------
+_INTAKE_REPLY_MAX = 800  # R-IL-61：单条采集回复总长上限
+_INQUIRY_WORDS = ("吗", "么", "呢", "好不好", "行不行", "要不要", "能不能",
+                  "可不可以", "可以吗", "安全吗", "为什么", "怎么", "如何", "咋")
+_SCAN_MERGE_CAP = 4  # §6.4 step 2：合并后确认项上限（每类一项）
+
+# scan 槽词表（R-IL-55 + v0.9 R-IL-62 修订）：去掉 是/否——"否"首先是
+# 孕产/ED 采集题的合法答案，不能被 scan 槽吞掉
+_SCAN_YES = ("确认", "本人")
+_SCAN_NO = ("取消", "家人")
+_VALUE_YES_ALL = ("确认", "是", "y", "Y", "yes", "YES")
+_VALUE_NO_ALL = ("取消", "否", "n", "N", "no", "NO")
+# §8.3：待采为孕产/ED（是/否题）时 value 槽只给 确认/取消，避免与采集题争夺
+_BOOL_FIELDS = ("pregnancy", "ed_weight_distress", "ed_binge_purge")
+# scan 类别 → 档案字段（done 前复核/撤回用，§6.4 step 5）
+_SCAN_FIELD = {"diseases": "diseases", "injuries": "injuries",
+               "pregnancy": "pregnancy", "ed_binge": "ed_binge_purge",
+               "ed_distress": "ed_weight_distress"}
+_FIELDS_BY_NAME = {f.name: f for f in INTAKE_FIELDS}
+
+
+@dataclass
+class _ConfirmState:
+    """确认槽（§8.3）：同一时刻仅一项；value 类排队上限 1（R-IL-59）。"""
+
+    slot: dict | None = None
+    queue: dict | None = None
+
+
+def _field_label(field) -> str:
+    """回显/待确认标签：题面首个实义中文片段，取不到回退字段名。"""
+    keywords = intake_llm.question_keywords(field.question)
+    return keywords[0] if keywords else field.name
+
+
+def _scan_question(items: list[dict]) -> str:
+    """按类别生成扫描确认问句（R-IL-55/61），多项用「；」连接。"""
+    parts: list[str] = []
+    for it in items:
+        cat = it["category"]
+        values = it.get("values") or []
+        if cat == "diseases":
+            parts.append("你提到了" + "、".join(values) + "，"
+                           + intake_llm.SCAN_CONFIRM_PROMPT_SELF)
+        elif cat == "injuries":
+            disp = {"膝": "膝部", "腰": "腰部", "肩颈": "肩颈",
+                    "其他": "其他部位"}
+            parts.append("你提到" + "、".join(disp.get(v, v) for v in values)
+                           + "有伤病情况，"
+                           + intake_llm.SCAN_CONFIRM_PROMPT_SELF)
+        elif cat == "pregnancy":
+            parts.append("你提到了孕产相关情况，"
+                           + intake_llm.SCAN_CONFIRM_PROMPT_SELF)
+        elif cat == "ed_binge":
+            parts.append("你近期是否有暴食或催吐行为？"
+                           + intake_llm.ED_CONSEQUENCE_NOTE
+                           + "（请回复「确认」或「取消」）")
+        elif cat == "ed_distress":
+            parts.append("近期你是否因体重或进食感到困扰？"
+                           + intake_llm.ED_CONSEQUENCE_NOTE
+                           + "（请回复「确认」或「取消」）")
+    return "；".join(parts)
+
+
+def _merge_scan_items(hits: list[intake_safety.ScanHit]
+                      ) -> tuple[list[dict], bool]:
+    """扫描命中按类别合并为确认项（§6.4 step 2），上限 4 类。
+
+    返回 (确认项, pain_only)：疼痛不单独确认——与伤病部位同现时随
+    injuries 入档；单独出现仅触发安全话术（不入档、不进确认槽）。
+    """
+    has_part = any(h.category == intake_safety.CATEGORY_INJURIES
+                   for h in hits)
+    pain_only = (
+        not has_part
+        and any(h.category == intake_safety.CATEGORY_PAIN for h in hits))
+    merged: dict[str, dict] = {}
+    for h in hits:
+        if h.category == intake_safety.CATEGORY_PAIN:
+            continue
+        item = merged.setdefault(
+            h.category, {"category": h.category, "values": []})
+        if h.value and h.value not in item["values"]:
+            item["values"].append(h.value)
+    items = list(merged.values())
+    if len(items) > _SCAN_MERGE_CAP:
+        logger.warning("scan 确认项超上限丢弃 %d 项",
+                       len(items) - _SCAN_MERGE_CAP)
+        items = items[:_SCAN_MERGE_CAP]
+    return items, pain_only
+
+
+def _fit_reply(parts: list[str], shrink_idx: int | None = None) -> str:
+    """按 R-IL-49 顺序拼接采集回复；超长从后往前先截 side_answer
+    （shrink_idx 指向的部件），扫描确认问句/回采题/重置提示永不截断。"""
+    parts = [p for p in parts if p]
+    if shrink_idx is not None and shrink_idx < len(parts):
+        others = sum(len(p) for i, p in enumerate(parts) if i != shrink_idx)
+        budget = _INTAKE_REPLY_MAX - others - 2 * (len(parts) - 1)
+        if budget >= 0 and len(parts[shrink_idx]) > budget:
+            parts[shrink_idx] = parts[shrink_idx][:budget]
+    return "\n\n".join(parts)
+
 
 class _Cancelled(Exception):
     """会话取消信号（编排层内部）。"""
@@ -67,7 +172,8 @@ class FitnessAgent:
                  factory: EngineFactory | None = None,
                  token_budget: int = CONTEXT_TOKEN_BUDGET_DEFAULT,
                  extract_memory_candidates: bool = False,
-                 retriever=None, embedder=None) -> None:
+                 retriever=None, embedder=None,
+                 intake_llm=None) -> None:
         self._llm = llm
         self._factory = factory
         self._token_budget = token_budget
@@ -80,7 +186,16 @@ class FitnessAgent:
         self._embedder = embedder
         self._memory = MemoryManager(factory=factory,
                                      embedder=embedder)  # R-2B-18 注入贯通
+        # 采集 LLM 辅助层（设计 §4：默认 None=关闭 → 纯严格解析零 LLM；
+        # 生产经 create_app 注入独立适配器实例）
+        self._intake_llm = intake_llm
         self._intakes: dict[tuple[int, int], IntakeStateMachine] = {}
+        # 采集伴随状态（与 _intakes 同生命周期）：首轮扫描缓冲（§6.4
+        # step 4）、确认槽（§8.3）、同字段重问计数（§10）
+        self._pending_scan: dict[tuple[int, int],
+                                 list[intake_safety.ScanHit]] = {}
+        self._confirm_states: dict[tuple[int, int], _ConfirmState] = {}
+        self._retry_counters: dict[tuple[int, int], dict[str, int]] = {}
         self._cancelled: set[tuple[int, int]] = set()
         self._active: set[tuple[int, int]] = set()  # R-2B-27 在途编排 key
 
@@ -211,7 +326,8 @@ class FitnessAgent:
     async def _ensure_profile(self, user_id: int, session_id: int,
                               raw_profile: dict | None, text: str,
                               trace_id: str):
-        """采集分支。返回 (events, Profile|None, just_completed|None)：
+        """采集分支（设计 §5 管道 0~6 步）。返回 (events, Profile|None,
+        just_completed|None)：
 
         - just_completed=True：本轮收齐档案（已落库）；
         - just_completed=False：档案早已完整（未走采集）；
@@ -224,28 +340,86 @@ class FitnessAgent:
             return events, profile, False
 
         key = (user_id, session_id)
+
         # R-2B-33 余项（P3）：字段齐全但非法的旧档案会反复引导、无出口——
         # 显式重置入口：作废当前档案版本（历史留痕不删除），清空采集
         # 状态后从第一问重新开始。仅采集语境（档案未过校验）生效，
         # 档案有效时的聊天不受"重置"字样影响。
         if text.strip() in ("重置", "重置采集"):
-            self._intakes.pop(key, None)
+            self._clear_intake_state(key)
             await self._run(repo.deactivate_current_profile, user_id,
                             factory=self._factory)
             sm = IntakeStateMachine(None)
             self._intakes[key] = sm
             first = sm.next_question()
+            assert first is not None
             guide = ("已为你重置档案采集，之前的档案版本仍保留在历史记录中。"
                      "我们从第一个问题重新开始：")
+            reply = _fit_reply(
+                [guide, str(first[1]), intake_llm.RESET_HINT])
             await self._run(repo.append_message, session_id, user_id,
-                            "assistant", guide + str(first[1]),
-                            factory=self._factory)
-            events.append(TokenEvent(token=guide))
-            events.append(TokenEvent(token=str(first[1])))
+                            "assistant", reply, factory=self._factory)
+            events.append(TokenEvent(token=reply))
             events.append(DoneEvent(finish_reason="intake_question",
                                     trace_id=trace_id))
             return events, None, None
+
+        # ---- 第 1 步：确定性安全扫描（任何路径都执行，含 intake_llm=None，
+        # 结果先入会话级缓冲——首轮状态机未建也有处可落，R-IL-45） ----
+        hits = intake_safety.scan(text)
+        if hits:
+            self._pending_scan.setdefault(key, []).extend(hits)
+        state = self._state(key)
         sm = self._intakes.get(key)
+
+        # ---- 第 0 步：裸确认词本地拦截（零 LLM，v0.9 R-IL-62/81/86） ----
+        if state.slot is not None and sm is not None:
+            slot = state.slot
+            nxt = sm.next_question()
+            cur_name = nxt[0] if nxt else None
+            verdict = None
+            if (cur_name is not None
+                    and cur_name not in intake.FREE_TEXT_FIELDS
+                    and sm.try_parse(text)):
+                # 当前题合法答案（试解析无副作用）→ 走正常采集管道，
+                # 不消费为确认词；scan 槽按 §6.4 step 3 覆盖校验结案
+                pass
+            else:
+                if slot["kind"] == "scan":
+                    verdict = self._resolve_lexicon(
+                        text, _SCAN_YES, _SCAN_NO)
+                elif (cur_name in _BOOL_FIELDS
+                      or cur_name in intake.FREE_TEXT_FIELDS):
+                    # 是/否题与自由文本字段都只给 确认/取消（R-IL-81）
+                    verdict = self._resolve_lexicon(text, ("确认",),
+                                                    ("取消",))
+                else:
+                    verdict = self._resolve_lexicon(
+                        text, _VALUE_YES_ALL, _VALUE_NO_ALL)
+            if verdict is not None:
+                return await self._resolve_confirmation(
+                    user_id, session_id, key, sm, state, verdict, trace_id)
+
+        # 扫描命中转确认槽（scan 优先插队，§6.4 step 2）
+        scan_confirm_part = ""
+        restate_part = ""
+        pain_wording = ""
+        buffered = self._pending_scan.pop(key, [])
+        if buffered:
+            items, pain_only = _merge_scan_items(buffered)
+            if items:
+                scan_touched = self._offer_scan(key, items)
+                if (scan_touched and state.slot is not None
+                        and state.slot["kind"] == "scan"):
+                    scan_confirm_part = state.slot["question"]
+            if pain_only:
+                pain_wording = (intake_llm.HEALTH_GATE_FALLBACK
+                                + "\n\n" + CANONICAL_DISCLAIMER)
+        elif state.slot is not None:
+            # 槽仍在且本轮未结案：结束后复述待确认项（§6.5，插话不清槽）
+            restate_part = state.slot["question"]
+
+        # ---- 首轮：建状态机（注入首轮缓冲已完成），phrase 首问 ----
         if sm is None:
             # R-2B-01：采集起点（含进程重启后 Z6 约定的重新采集）——
             # 首轮主动下发第一个问题，不消费首条用户消息
@@ -256,50 +430,505 @@ class FitnessAgent:
                 # R-2B-33：字段齐全但校验未过——给可修复引导而非 500
                 guide = ("档案信息校验未通过，请检查已填写的健康信息后"
                          "重新输入，或回复「重置」从头重新采集。")
+                reply = _fit_reply([guide, intake_llm.RESET_HINT])
                 await self._run(repo.append_message, session_id, user_id,
-                                "assistant", guide, factory=self._factory)
-                events.append(TokenEvent(token=guide))
+                                "assistant", reply, factory=self._factory)
+                events.append(TokenEvent(token=reply))
                 events.append(DoneEvent(finish_reason="intake_retry",
                                         trace_id=trace_id))
                 return events, None, None
+            # 首轮拼接顺序（R-IL-54）：扫描确认问句 → 首问 phrase 文案 →
+            # 常驻重置提示
+            if self._intake_llm is not None:
+                first_q = await intake_llm.phrase(
+                    self._intake_llm, _FIELDS_BY_NAME[first[0]], [])
+            else:
+                first_q = first[1]
+            reply = _fit_reply(
+                [scan_confirm_part, pain_wording, first_q,
+                 intake_llm.RESET_HINT])
             # R-2B-33：首问落 assistant 消息，对话历史完整可续
             await self._run(repo.append_message, session_id, user_id,
-                            "assistant", str(first[1]),
-                            factory=self._factory)
-            events.append(TokenEvent(token=str(first[1])))
+                            "assistant", reply, factory=self._factory)
+            events.append(TokenEvent(token=reply))
             events.append(DoneEvent(finish_reason="intake_question",
                                     trace_id=trace_id))
             return events, None, None
+
+        # ---- 第 2/3 步：LLM 提取管道（intake_llm=None → 零 LLM 严格解析） ----
+        extract_result = None
+        side_part = ""
+        knowledge_blocks: list[str] = []
+        knowledge_items: list[dict] = []
+        knowledge_keys: set[str] = set()
+        if self._intake_llm is not None:
+            # R-IL-34/46：疑问词预筛后才检索（k=4），零补全调用
+            if (any(w in text for w in _INQUIRY_WORDS)
+                    or "？" in text or "?" in text):
+                knowledge_hits = await self._search_knowledge(text)
+                (knowledge_blocks, citations,
+                 knowledge_items) = self._format_knowledge(
+                    [hit.chunk for hit in knowledge_hits])
+                knowledge_keys = {c["key"] for c in citations}
+            self._check_cancelled(key)
+            pending_fields = [f for f in INTAKE_FIELDS
+                              if f.name not in sm.answers]
+            extract_result = await intake_llm.extract(
+                self._intake_llm, text, pending_fields,
+                knowledge_blocks or None)
+            self._check_cancelled(key)
+
+        # 逐字段独立判定（R-IL-17）：本地解析 + evidence 强度 + 关联校验
+        adopted_echo: list[str] = []
+        if extract_result and extract_result.fields:
+            resolved: dict[str, str] = {}
+            supported_candidates: dict[str, str] = {}
+            for fname, payload in extract_result.fields.items():
+                raw = payload["value"]
+                ev = payload["evidence"]
+                raw_str = "、".join(raw) if isinstance(raw, list) else raw
+                alias_hit = intake.alias_lookup(fname, raw_str)
+                fuzzy_hit = intake.fuzzy_resolve(fname, raw_str)
+                candidate = alias_hit or fuzzy_hit or raw_str
+                supported = (
+                    intake_llm.evidence_supports(raw_str, ev)
+                    or (alias_hit is not None
+                        and intake_llm.evidence_supports(alias_hit, ev))
+                    or (fuzzy_hit is not None
+                        and intake_llm.evidence_supports(fuzzy_hit, ev)))
+                if not supported:
+                    # 推断值不进采用集，进确认槽（§8.1/§8.3）
+                    self._offer_value_confirm(key, fname, candidate)
+                    continue
+                supported_candidates[fname] = candidate
+                resolved[fname] = candidate
+            if resolved:
+                result = sm.feed_parsed(resolved)
+                for fname in result["adopted"]:
+                    self._retry_counters.get(key, {}).pop(fname, None)
+                    adopted_echo.append(
+                        f"已记录：{_field_label(_FIELDS_BY_NAME[fname])}="
+                        f"{resolved[fname]}")
+                for fname, reason in result["failed"].items():
+                    logger.info("extract 字段未采用（field=%s）：%s",
+                                fname, reason)
+                    # R-IL-65：parser 失败但 evidence 有字面支撑（歧义
+                    # 口语，如"在家练"）→ 进确认槽，不直接丢弃
+                    cand = supported_candidates.get(fname)
+                    if cand is not None:
+                        self._offer_value_confirm(key, fname, cand)
+                self._prune_confirm_slots(key, sm)
+
+        # side_q 回答（§6.2/6.3，只作用 side_answer，R-IL-28）
+        if extract_result and extract_result.side_q.strip():
+            side_part = self._build_side_answer(
+                extract_result, knowledge_blocks, knowledge_items,
+                knowledge_keys)
+
+        # 槽文案统一收口（§6.5）：本轮已展示 scan 确认问句的不再复述；
+        # 未展示而槽仍存在（既有未结案 / extract 新推断出的 value 槽）→
+        # 复述最新问句；槽已被管道结案/清理 → 同步失效
+        if scan_confirm_part:
+            if state.slot and state.slot["kind"] == "scan":
+                scan_confirm_part = state.slot["question"]
+            else:
+                scan_confirm_part = ""
+        elif state.slot is not None:
+            restate_part = state.slot["question"]
+        else:
+            restate_part = ""
+
+        # ---- 采用集 A 非空（R-IL-31 定序） ----
+        if adopted_echo:
+            reply_parts = [*adopted_echo]
+            if side_part:
+                reply_parts.append(side_part)
+            if pain_wording:
+                reply_parts.append(pain_wording)
+            if scan_confirm_part:
+                reply_parts.append(scan_confirm_part)
+            reply_parts.append(intake_llm.TRANSITION_SIDE if side_part
+                               else intake_llm.TRANSITION_ADOPTED)
+            if sm.next_question() is None:
+                # 提取采用可能直接收齐 → done 流程
+                return await self._finish_intake(
+                    sm, user_id, session_id, key, trace_id,
+                    prefix=reply_parts)
+            reply_parts.append(
+                f"（继续采集：{sm.next_question()[1]}）")
+            if restate_part:
+                reply_parts.append(restate_part)
+            reply = _fit_reply(
+                [*reply_parts, intake_llm.RESET_HINT],
+                shrink_idx=1 if side_part else None)
+            return await self._emit_intake(events, session_id, user_id,
+                                           reply, trace_id)
+
+        # ---- A 为空：整条消息走严格解析 feed ----
+        fed_field = sm.next_question()
+        fed_name = fed_field[0] if fed_field else None
         status, payload = sm.feed(text)
-        if status == "parse_error":
-            events.append(TokenEvent(token=payload))
-            events.append(DoneEvent(finish_reason="intake_retry",
-                                    trace_id=trace_id))
-            return events, None, None
+        if status == "done":
+            self._prune_confirm_slots(key, sm)
+            prefix = [p for p in (side_part, pain_wording,
+                                  scan_confirm_part) if p]
+            return await self._finish_intake(
+                sm, user_id, session_id, key, trace_id,
+                prefix=prefix or None)
         if status == "question":
-            await self._run(repo.append_message, session_id, user_id,
-                            "assistant", str(payload), factory=self._factory)
-            events.append(TokenEvent(token=str(payload)))
-            events.append(DoneEvent(finish_reason="intake_question",
-                                    trace_id=trace_id))
-            return events, None, None
-        # done：收齐必填项 → 组装校验落库
+            self._prune_confirm_slots(key, sm)
+            if fed_name:
+                self._retry_counters.get(key, {}).pop(fed_name, None)
+            parts = [p for p in (side_part, pain_wording,
+                                 scan_confirm_part) if p]
+            parts.append(intake_llm.TRANSITION_SIDE if side_part
+                         else intake_llm.TRANSITION_CONTINUE)
+            parts.append(f"（继续采集：{payload}）")
+            if restate_part:
+                parts.append(restate_part)
+            reply = _fit_reply(
+                [*parts, intake_llm.RESET_HINT],
+                shrink_idx=0 if side_part else None)
+            return await self._emit_intake(events, session_id, user_id,
+                                           reply, trace_id)
+        # parse_error → §9 模糊兜底（白名单字段）→ 仍失败友好重问
+        cur_name, cur_question = sm.next_question()
+        fuzzy_hit = intake.fuzzy_resolve(cur_name, text)
+        if fuzzy_hit is not None:
+            logger.info("模糊匹配命中（field=%s）", cur_name)
+            status2, payload2 = sm.feed(fuzzy_hit)
+            echo = (f"已记录：{_field_label(_FIELDS_BY_NAME[cur_name])}="
+                    f"{fuzzy_hit}")
+            self._retry_counters.get(key, {}).pop(cur_name, None)
+            if status2 == "done":
+                return await self._finish_intake(
+                    sm, user_id, session_id, key, trace_id, prefix=[echo])
+            parts = [echo, *[p for p in (side_part, pain_wording,
+                                        scan_confirm_part) if p],
+                     intake_llm.TRANSITION_CONTINUE,
+                     f"（继续采集：{payload2}）"]
+            if restate_part:
+                parts.append(restate_part)
+            reply = _fit_reply([*parts, intake_llm.RESET_HINT],
+                               shrink_idx=1 if side_part else None)
+            return await self._emit_intake(events, session_id, user_id,
+                                           reply, trace_id)
+        # side_q 非空且 A 为空：先答后采，待采字段不变（§5 step 3）
+        if extract_result and extract_result.side_q.strip():
+            parts = [p for p in (side_part, pain_wording,
+                                 scan_confirm_part) if p]
+            parts.extend([intake_llm.TRANSITION_SIDE,
+                          f"（回到刚才的问题：{cur_question}）"])
+            if restate_part:
+                parts.append(restate_part)
+            reply = _fit_reply([*parts, intake_llm.RESET_HINT],
+                               shrink_idx=0 if side_part else None)
+            return await self._emit_intake(events, session_id, user_id,
+                                           reply, trace_id)
+        # 同字段重问计数（§10）：2 次未过 → 重置引导
+        counters = self._retry_counters.setdefault(key, {})
+        counters[cur_name] = counters.get(cur_name, 0) + 1
+        base = [p for p in (pain_wording, scan_confirm_part) if p]
+        if restate_part:
+            base.append(restate_part)  # §6.5：插话/误答不清槽，复述待确认项
+        if counters[cur_name] >= 2:
+            base.append("同一问题连续两次未能处理。建议回复「重置」从头重新采集。")
+        base.append(str(payload))
+        reply = _fit_reply([*base, intake_llm.RESET_HINT])
+        return await self._emit_intake(events, session_id, user_id, reply,
+                                       trace_id, finish="intake_retry")
+
+    # ------------------------------------------------------------------
+    # 采集伴随状态（设计 §6.4/§8.3/§10）
+    # ------------------------------------------------------------------
+
+    def _clear_intake_state(self, key: tuple[int, int]) -> None:
+        """「重置」/恢复时清空采集伴随状态（与 _intakes 同生命周期）。"""
+        self._intakes.pop(key, None)
+        self._pending_scan.pop(key, None)
+        self._confirm_states.pop(key, None)
+        self._retry_counters.pop(key, None)
+
+    def _state(self, key: tuple[int, int]) -> _ConfirmState:
+        return self._confirm_states.setdefault(key, _ConfirmState())
+
+    def _offer_scan(self, key: tuple[int, int], items: list[dict]) -> bool:
+        """扫描确认项入槽（§6.4 step 2）：scan 优先于 value 槽。
+
+        返回本轮是否新建/更新了 scan 槽（决定问句是否进本轮确认位）。
+        """
+        state = self._state(key)
+        if state.slot is None:
+            state.slot = {"kind": "scan", "items": items,
+                          "question": _scan_question(items)}
+            return True
+        if state.slot["kind"] == "scan":
+            existing = {it["category"]: it for it in state.slot["items"]}
+            touched = False
+            for it in items:
+                target = existing.get(it["category"])
+                if target is not None:
+                    for v in it["values"]:
+                        if v not in target["values"]:
+                            target["values"].append(v)
+                            touched = True
+                elif len(state.slot["items"]) < _SCAN_MERGE_CAP:
+                    state.slot["items"].append(it)
+                    existing[it["category"]] = it
+                    touched = True
+                else:
+                    logger.warning(
+                        "scan 确认项超上限丢弃（category=%s）", it["category"])
+            if touched:
+                state.slot["question"] = _scan_question(state.slot["items"])
+            return touched
+        # value 槽被占：scan 插队，value 转排队（上限 1，保留先到项）
+        if state.queue is None:
+            state.queue = state.slot
+        else:
+            logger.warning("value 排队槽已满，保留先到项（field=%s）",
+                           state.slot.get("field"))
+        state.slot = {"kind": "scan", "items": items,
+                      "question": _scan_question(items)}
+        return True
+
+    def _offer_value_confirm(self, key: tuple[int, int], field_name: str,
+                             candidate: str) -> bool:
+        """推断值进确认槽（§8.3）；槽占用按 §6.4 step 2 规则处理。"""
+        state = self._state(key)
+        question = (f"（待确认：{_field_label(_FIELDS_BY_NAME[field_name])}="
+                    f"{candidate}，回复「确认」或「取消」）")
+        item = {"kind": "value", "field": field_name, "value": candidate,
+                "question": question}
+        if state.slot is None:
+            state.slot = item
+            return True
+        if state.slot["kind"] == "value":
+            if state.slot["field"] == field_name:
+                state.slot.update(value=candidate, question=question)
+                return True
+            logger.info("value 槽被占，丢弃后到项（field=%s）", field_name)
+            return False
+        if state.queue is None:
+            state.queue = item
+            return True
+        logger.info("value 排队槽已满，丢弃后到项（field=%s）", field_name)
+        return False
+
+    @staticmethod
+    def _scan_covered(sm, item: dict) -> bool:
+        """覆盖校验（v0.9 R-IL-63）：scan 项仅在答案**覆盖**其值时结案。
+
+        diseases/injuries：采用集合包含全部 scan 值且不含"无"；
+        pregnancy/ed 两题：采用值为 True。未答/冲突（如自述高血压后
+        又答"无"）→ 保留 scan 项并复述确认问句，不得静默结案。
+        """
+        field = _SCAN_FIELD[item["category"]]
+        if field not in sm.answers:
+            return False
+        value = sm.answers[field]
+        if item["category"] in ("diseases", "injuries"):
+            values = item.get("values") or []
+            return ("无" not in value
+                    and all(v in value for v in values))
+        return value is True
+
+    def _prune_confirm_slots(self, key: tuple[int, int], sm) -> None:
+        """槽清理（§8.3 + §6.4 step 3/5，v0.9 R-IL-63）：scan 项只按
+        覆盖校验结案（确认/取消在 _resolve_confirmation 显式处理，不经
+        此处静默移除）；value 槽/队列在绑定字段已答时清除。"""
+        state = self._confirm_states.get(key)
+        if state is None:
+            return
+        slot = state.slot
+        if slot is not None and slot["kind"] == "scan":
+            remaining = [it for it in slot["items"]
+                         if not self._scan_covered(sm, it)]
+            dropped = len(slot["items"]) - len(remaining)
+            if dropped:
+                logger.info("scan 项按覆盖校验结案 %d 项", dropped)
+            if not remaining:
+                state.slot = None
+                if state.queue is not None:
+                    state.slot = state.queue
+                    state.queue = None
+            else:
+                slot["items"] = remaining
+                slot["question"] = _scan_question(remaining)
+        slot = state.slot
+        if (slot is not None and slot["kind"] == "value"
+                and slot["field"] in sm.answers):
+            state.slot = None
+            if state.queue is not None:
+                state.slot = state.queue
+                state.queue = None
+        if state.queue is not None and state.queue["field"] in sm.answers:
+            state.queue = None
+
+    @staticmethod
+    def _resolve_lexicon(text: str, yes: tuple[str, ...],
+                         no: tuple[str, ...]) -> bool | None:
+        """裸确认词判定（§5 第 0 步，零 LLM）：精确命中，或 ≤8 字短句
+        内含词表词且无否定词（"不想取消"不误判）。"""
+        stripped = text.strip()
+        negated = any(m in stripped for m in ("不", "别", "没有"))
+        for w in yes:
+            if stripped == w or (not negated and w in stripped
+                                 and len(stripped) <= 8):
+                return True
+        for w in no:
+            if stripped == w or (not negated and w in stripped
+                                 and len(stripped) <= 8):
+                return False
+        return None
+
+    @staticmethod
+    def _apply_scan_items(sm, items: list[dict]) -> list[str]:
+        """扫描确认「是」→ 入档合并（§6.4 step 3，R-IL-45/50），返回回显行。"""
+        echoes: list[str] = []
+        for it in items:
+            cat = it["category"]
+            values = it.get("values") or []
+            if cat == "diseases":
+                cur = [d for d in (sm.answers.get("diseases") or [])
+                       if d != "无"]
+                for v in values:
+                    if v not in cur:
+                        cur.append(v)
+                sm.set_answer("diseases", cur)
+                echoes.append("已记录：基础疾病=" + "、".join(cur))
+            elif cat == "injuries":
+                cur = [i for i in (sm.answers.get("injuries") or [])
+                       if i != "无"]
+                for v in values:
+                    if v not in cur:
+                        cur.append(v)
+                sm.set_answer("injuries", cur)
+                echoes.append("已记录：伤病部位=" + "、".join(cur))
+            elif cat == "pregnancy":
+                sm.set_answer("pregnancy", True)
+                echoes.append("已记录：孕产期=是")
+            elif cat == "ed_binge":
+                sm.set_answer("ed_binge_purge", True)
+                echoes.append("已记录：近 3 个月暴食/催吐=是")
+            elif cat == "ed_distress":
+                sm.set_answer("ed_weight_distress", True)
+                echoes.append("已记录：体重/进食困扰=是")
+        return echoes
+
+    async def _resolve_confirmation(self, user_id: int, session_id: int,
+                                    key: tuple[int, int], sm, state,
+                                    verdict: bool, trace_id: str):
+        """裸确认词结案（§5 第 0 步）：入档/丢弃 → 回复并回到采集。"""
+        events: list[AgentEvent] = []
+        slot = state.slot
+        assert slot is not None
+        adopted = False
+        reply_parts: list[str] = []
+        if slot["kind"] == "scan":
+            if verdict:
+                reply_parts.extend(self._apply_scan_items(sm, slot["items"]))
+                adopted = True
+            else:
+                logger.info("scan 确认被取消（仅类别计数）")
+        else:
+            field_name = slot["field"]
+            if verdict:
+                result = sm.feed_parsed({field_name: slot["value"]})
+                if field_name in result["adopted"]:
+                    adopted = True
+                    self._retry_counters.get(key, {}).pop(field_name, None)
+                    reply_parts.append(
+                        f"已记录：{_field_label(_FIELDS_BY_NAME[field_name])}="
+                        f"{slot['value']}")
+                else:
+                    reply_parts.append(
+                        result["failed"].get(field_name, "校验未通过"))
+            else:
+                logger.info("value 确认被取消（field=%s）", field_name)
+        state.slot = None
+        if state.queue is not None:
+            state.slot = state.queue
+            state.queue = None
+        self._prune_confirm_slots(key, sm)
+        # 确认入档可能直接收齐档案 → done 流程
+        if sm.next_question() is None:
+            return await self._finish_intake(
+                sm, user_id, session_id, key, trace_id, prefix=reply_parts)
+        reply_parts.append(intake_llm.TRANSITION_ADOPTED if adopted
+                           else intake_llm.TRANSITION_CONTINUE)
+        nq = sm.next_question()
+        assert nq is not None
+        prefix = (intake_llm.RESUME_PREFIX_ADOPTED if adopted
+                  else intake_llm.RESUME_PREFIX_BACK)
+        reply_parts.append(f"{prefix}{nq[1]}）")
+        if state.slot is not None:
+            reply_parts.append(state.slot["question"])
+        reply = _fit_reply([*reply_parts, intake_llm.RESET_HINT])
+        await self._run(repo.append_message, session_id, user_id,
+                        "assistant", reply, factory=self._factory)
+        events.append(TokenEvent(token=reply))
+        events.append(DoneEvent(finish_reason="intake_question",
+                                trace_id=trace_id))
+        return events, None, None
+
+    async def _finish_intake(self, sm, user_id: int, session_id: int,
+                             key: tuple[int, int], trace_id: str,
+                             prefix: list[str] | None = None):
+        """收齐后终检落库（§10 恢复流程 + §6.4 step 5 入档前复核）。"""
+        events: list[AgentEvent] = []
         try:
-            profile = Profile(**payload)
+            profile = Profile(**sm.answers)
         except TypeError as e:
             events.append(ErrorEvent(code="profile_invalid",
                                      message=str(e), trace_id=trace_id))
             events.append(DoneEvent(finish_reason="error",
                                     trace_id=trace_id))
             return events, None, None
-        errors = validate_profile(profile)
+        errors = validate_profile_fields(profile)
         if errors:
-            events.append(ErrorEvent(code="profile_invalid",
-                                     message="；".join(errors),
-                                     trace_id=trace_id))
-            events.append(DoneEvent(finish_reason="error",
+            field_name, msg = errors[0]
+            counters = self._retry_counters.setdefault(key, {})
+            counters[field_name] = counters.get(field_name, 0) + 1
+            sm.retract(field_name)
+            self._prune_confirm_slots(key, sm)
+            if counters[field_name] >= 2:
+                tail = (f"{msg}。同一问题连续两次校验未通过，"
+                        "建议回复「重置」从头重新采集。")
+            else:
+                tail = (f"{msg}（重新回答："
+                        f"{_FIELDS_BY_NAME[field_name].question}）")
+            reply = _fit_reply([*(prefix or []), tail,
+                                intake_llm.RESET_HINT])
+            await self._run(repo.append_message, session_id, user_id,
+                            "assistant", reply, factory=self._factory)
+            events.append(TokenEvent(token=reply))
+            events.append(DoneEvent(finish_reason="intake_retry",
                                     trace_id=trace_id))
             return events, None, None
+        self._check_cancelled(key)
+        # done 前复核（§6.4 step 5 + v0.9 R-IL-64，自述必入档不变式）：
+        # 扫描确认未结案 → **不清槽**——原样复述确认问句，确认/取消后
+        # 再走完成或撤回；不得把槽清空后把用户回答当普通题解析
+        state = self._confirm_states.get(key)
+        if state and state.slot is not None \
+                and state.slot["kind"] == "scan":
+            reply = _fit_reply(
+                [*(prefix or []), state.slot["question"],
+                 "完成档案前请先确认上面的健康信息"
+                 "（回复「确认」或「取消」）。", intake_llm.RESET_HINT])
+            await self._run(repo.append_message, session_id, user_id,
+                            "assistant", reply, factory=self._factory)
+            events.append(TokenEvent(token=reply))
+            events.append(DoneEvent(finish_reason="intake_question",
+                                    trace_id=trace_id))
+            return events, None, None
+        if prefix:
+            echo = "\n\n".join(p for p in prefix if p)
+            if echo:
+                await self._run(repo.append_message, session_id, user_id,
+                                "assistant", echo, factory=self._factory)
+                events.append(TokenEvent(token=echo))
         events.append(ToolStartEvent(
             name="save_user_profile",
             args={"schema_version": PROFILE_SCHEMA_VERSION}))
@@ -308,6 +937,43 @@ class FitnessAgent:
         events.append(ToolResultEvent(name="save_user_profile",
                                       result={"ok": True}))
         return events, profile, True
+
+    def _build_side_answer(self, extract_result, knowledge_blocks,
+                           knowledge_items, knowledge_keys) -> str:
+        """side_q → side_answer（§6.2/6.3，R-IL-28/30/35/40/41）。"""
+        side_q = extract_result.side_q.strip()
+        # 健康敏感词门（R-IL-30/40）：不生成实质回答，固定安全引导+免责
+        if intake_safety.scan(side_q):
+            return (intake_llm.HEALTH_GATE_FALLBACK + "\n\n"
+                    + CANONICAL_DISCLAIMER)
+        # 无知识命中不调模型回答（R-IL-30），直接用固定话术
+        if not knowledge_blocks:
+            return intake_llm.SIDE_ANSWER_FALLBACK
+        cand = extract_result.side_answer.strip()
+        if not cand:
+            return intake_llm.SIDE_ANSWER_FALLBACK
+        allowed = guard.collect_allowed_numbers({"knowledge": knowledge_items})
+        failures = guard.validate_output(
+            cand, allowed, allowed_citations=knowledge_keys,
+            require_disclaimer=False)
+        # R-IL-41：守卫只查越界不查存在——显式要求至少一个合法引用
+        if failures or not guard.extract_citations(cand):
+            logger.info("side_answer 守卫未过回落固定话术（failures=%d）",
+                        len(failures))
+            return intake_llm.SIDE_ANSWER_FALLBACK
+        # R-IL-35：[K#] 下发前剥离（采集气泡不展示来源列表）
+        stripped = re.sub(r"\[K\d+\]", "", cand).strip()
+        return stripped + "\n\n" + CANONICAL_DISCLAIMER
+
+    async def _emit_intake(self, events: list[AgentEvent], session_id: int,
+                           user_id: int, reply: str, trace_id: str, *,
+                           finish: str = "intake_question"):
+        """采集回复统一出口：落 assistant 消息 → 气泡 → done。"""
+        await self._run(repo.append_message, session_id, user_id,
+                        "assistant", reply, factory=self._factory)
+        events.append(TokenEvent(token=reply))
+        events.append(DoneEvent(finish_reason=finish, trace_id=trace_id))
+        return events, None, None
 
     @staticmethod
     def _to_valid_profile(raw: dict | None) -> Profile | None:
@@ -534,6 +1200,11 @@ class FitnessAgent:
         self._check_cancelled(key)
 
         injuries = [i for i in profile.injuries if i != "无"]
+        # R-IL-57：injuries 含"其他"（未明确部位）→ 排除全部已知禁忌
+        # 并集保守选材，cautions 注明（不再只是一句提示）
+        conservative = "其他" in injuries
+        if conservative:
+            injuries = sorted(set(injuries) | {"膝", "腰", "肩颈"})
         yield ToolStartEvent(name="list_exercises",
                              args={"exclude_contraindications": injuries})
         catalog = await self._run(repo.list_exercises,
@@ -554,8 +1225,12 @@ class FitnessAgent:
         if knowledge_text:
             system += ("\n\n" + KNOWLEDGE_BLOCK_NOTE
                        + "\n<knowledge>\n" + knowledge_text + "\n</knowledge>")
+        plan_cautions = list(assessed["cautions"])
+        if conservative:
+            plan_cautions.append(
+                "存在未明确伤病，已按保守方案选材，建议咨询专业人士")
         context = {"facts": facts, "plan": plan_json,
-                   "cautions": assessed["cautions"],
+                   "cautions": plan_cautions,
                    "knowledge": knowledge_items,
                    "progress_note": "训练计划已由确定性代码生成，"
                                     "请将其整理为易读文案"}

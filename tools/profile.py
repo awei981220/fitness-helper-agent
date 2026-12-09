@@ -138,77 +138,107 @@ def normalize_diseases(raw: list) -> list:
 # 校验
 # ---------------------------------------------------------------------------
 
-def validate_profile(p: Profile) -> list:
-    """校验档案，返回问题列表（空列表 = 通过）。
+def validate_profile_fields(p: Profile) -> list[tuple[str, str]]:
+    """字段级校验：返回 [(字段名, 问题文案)]（空列表 = 通过）。
 
-    2A/B2-5：健康筛查必填（显式回答）——缺项/未筛查一律报错，不得用
-    默认值蒙混；年龄 18+ 硬校验（D7）。
+    采集智能化设计（2026-12-09）：供采集恢复流程定位首个问题字段并
+    retract 重问；`validate_profile` 复用本函数保持旧签名。字段名与
+    `Profile`/采集字段同名；非采集字段（选填项）以自身字段名返回。
     """
-    errors = []
+    fields: list[tuple[str, str]] = []
 
     # 基础身份
     if p.sex not in ("male", "female"):
-        errors.append("sex 必须为 'male' 或 'female'")
+        fields.append(("sex", "sex 必须为 'male' 或 'female'"))
     if not (18 <= p.age <= 100):
-        errors.append("本产品仅面向 18 周岁及以上用户，年龄须在 18-100 范围内（D7）")
+        fields.append(("age", "本产品仅面向 18 周岁及以上用户，年龄须在 "
+                              "18-100 范围内（D7）"))
     if not (100 <= p.height_cm <= 250):
-        errors.append("身高应在 100-250 cm 范围内")
+        fields.append(("height_cm", "身高应在 100-250 cm 范围内"))
     if not (20 <= p.weight_kg <= 300):
-        errors.append("体重应在 20-300 kg 范围内")
+        fields.append(("weight_kg", "体重应在 20-300 kg 范围内"))
 
     # 身体成分
     if p.body_fat_pct is not None and not (3 <= p.body_fat_pct <= 60):
-        errors.append("体脂率应在 3%-60% 范围内")
+        fields.append(("body_fat_pct", "体脂率应在 3%-60% 范围内"))
     if p.waist_cm is not None and not (40 <= p.waist_cm <= 200):
-        errors.append("腰围应在 40-200 cm 范围内")
+        fields.append(("waist_cm", "腰围应在 40-200 cm 范围内"))
 
     # 健康筛查（必填；R-2A-05：空列表 = 未回答，必须显式选择——
     # 无疾病/无伤病填 ["无"]，不得以"什么都不填"蒙混）
     if not p.diseases:
-        errors.append("疾病筛查必须显式选择（无疾病填 ['无']），不得留空")
+        fields.append(("diseases", "疾病筛查必须显式选择（无疾病填 "
+                                   "['无']），不得留空"))
     if not p.injuries:
-        errors.append("伤病筛查必须显式选择（无伤病填 ['无']），不得留空")
+        fields.append(("injuries", "伤病筛查必须显式选择（无伤病填 "
+                                   "['无']），不得留空"))
     diseases = normalize_diseases(p.diseases)
     for name in diseases:
         if name not in VALID_DISEASES:
-            errors.append(f"无法识别的疾病名称: {name!r}（请在枚举 {VALID_DISEASES} 内选择）")
+            fields.append(("diseases",
+                           f"无法识别的疾病名称: {name!r}（请在枚举 "
+                           f"{VALID_DISEASES} 内选择）"))
     for name in p.injuries:
         if name not in VALID_INJURIES:
-            errors.append(f"无法识别的伤病部位: {name!r}（请在枚举 {VALID_INJURIES} 内选择）")
-    if any(getattr(p, q) is None for q in ED_QUESTIONS):
-        errors.append("ED 筛查两题（体重/进食困扰、近 3 月暴食/催吐）必须明确回答，不得留空")
+            fields.append(("injuries",
+                           f"无法识别的伤病部位: {name!r}（请在枚举 "
+                           f"{VALID_INJURIES} 内选择）"))
+    if p.ed_weight_distress is None:
+        fields.append(("ed_weight_distress",
+                       "ED 筛查两题（体重/进食困扰、近 3 月暴食/催吐）"
+                       "必须明确回答，不得留空"))
+    if p.ed_binge_purge is None:
+        fields.append(("ed_binge_purge",
+                       "ED 筛查两题（体重/进食困扰、近 3 月暴食/催吐）"
+                       "必须明确回答，不得留空"))
     if p.pregnancy and p.sex != "female":
-        errors.append("孕产期字段仅适用于女性档案")
+        fields.append(("pregnancy", "孕产期字段仅适用于女性档案"))
 
     # 训练目标
     if p.primary_goal not in VALID_GOALS:
-        errors.append(f"主目标必须是 {VALID_GOALS} 之一")
+        fields.append(("primary_goal", f"主目标必须是 {VALID_GOALS} 之一"))
     if p.secondary_goal is not None and p.secondary_goal not in VALID_GOALS:
-        errors.append(f"次要目标必须是 {VALID_GOALS} 之一")
+        fields.append(("secondary_goal",
+                       f"次要目标必须是 {VALID_GOALS} 之一"))
     if not (4 <= p.goal_horizon_weeks <= 52):
-        errors.append("期望周期应在 4-52 周范围内")
+        fields.append(("goal_horizon_weeks", "期望周期应在 4-52 周范围内"))
 
     # 训练条件
     if p.environment not in VALID_ENVIRONMENTS:
-        errors.append(f"训练环境必须是 {VALID_ENVIRONMENTS} 之一")
+        fields.append(("environment",
+                       f"训练环境必须是 {VALID_ENVIRONMENTS} 之一"))
     if not (2 <= p.days_per_week <= 6):
-        errors.append("每周可练天数应在 2-6 天范围内")
+        fields.append(("days_per_week", "每周可练天数应在 2-6 天范围内"))
     if p.session_minutes not in ("<30", "30-60", "60-90"):
-        errors.append("每次时长必须是 '<30' / '30-60' / '60-90'")
+        fields.append(("session_minutes",
+                       "每次时长必须是 '<30' / '30-60' / '60-90'"))
     if p.experience not in VALID_EXPERIENCE:
-        errors.append(f"训练经验必须是 {VALID_EXPERIENCE} 之一")
+        fields.append(("experience",
+                       f"训练经验必须是 {VALID_EXPERIENCE} 之一"))
 
     # 生活方式
     if p.daily_activity not in VALID_ACTIVITY:
-        errors.append(f"日常活动量必须是 {VALID_ACTIVITY} 之一")
+        fields.append(("daily_activity",
+                       f"日常活动量必须是 {VALID_ACTIVITY} 之一"))
     if p.sleep_hours is not None and not (3 <= p.sleep_hours <= 14):
-        errors.append("睡眠时长应在 3-14 小时范围内")
+        fields.append(("sleep_hours", "睡眠时长应在 3-14 小时范围内"))
 
     # 饮食偏好
     if p.eat_out_freq not in VALID_EAT_OUT:
-        errors.append(f"外食频率必须是 {VALID_EAT_OUT} 之一")
+        fields.append(("eat_out_freq",
+                       f"外食频率必须是 {VALID_EAT_OUT} 之一"))
 
-    return errors
+    return fields
+
+
+def validate_profile(p: Profile) -> list:
+    """校验档案，返回问题列表（空列表 = 通过）。
+
+    2A/B2-5：健康筛查必填（显式回答）——缺项/未筛查一律报错，不得用
+    默认值蒙混；年龄 18+ 硬校验（D7）。本函数为 `validate_profile_fields`
+    的兼容包装（采集智能化设计，2026-12-09），返回值与旧行为一致。
+    """
+    return [msg for _, msg in validate_profile_fields(p)]
 
 
 def check_safety_redline(p: Profile) -> dict:

@@ -17,6 +17,23 @@ const FINISH_LABEL: Record<string, string> = {
   intake_retry: "采集重试", refused: "已按安全策略拒绝", error: "出错",
 };
 
+/** 错误码 → 固定文案表（trace_id 小字另附，不对用户暴露内部细节） */
+const ERROR_TEXT: Record<string, string> = {
+  llm_rate_limited: "AI 服务当前较忙，请稍等片刻后重试。",
+  llm_unavailable: "AI 服务暂时不可用，请稍后重试。",
+  llm_auth_error: "AI 服务配置异常，请联系支持人员。",
+  llm_budget_exceeded: "今日 AI 用量已达上限，请明天再试。",
+  guard_failed: "这条回复未通过安全校验，已拦截。请换个方式提问。",
+  profile_invalid: "档案信息校验未通过，请检查修正后重试。",
+  internal_error: "服务暂时开小差了，请稍后重试。",
+};
+
+const DEFAULT_ERROR_TEXT = "请求处理失败，请稍后重试。";
+
+function errorText(code: string | undefined): string {
+  return (code && ERROR_TEXT[code]) || DEFAULT_ERROR_TEXT;
+}
+
 export default function ChatPage() {
   const [sessions, setSessions] = useState<ChatSessionInfo[]>([]);
   const [activeSession, setActiveSession] = useState<number | null>(null);
@@ -82,7 +99,20 @@ export default function ChatPage() {
         setLastHeartbeat(new Date());
         break;
       case "error":
-        setError(`${ev.message}（${ev.code} / ${ev.trace_id}）`);
+        // 错误码固定文案落 assistant 气泡（trace_id 小字走 activity），
+        // 聊天就此收口不卡死，用户可直接继续输入
+        setMessages((prev) => {
+          const next = [...prev];
+          const last = next[next.length - 1];
+          if (last && last.role === "assistant") {
+            next[next.length - 1] = {
+              ...last, text: errorText(ev.code), streaming: false,
+              activity: [...last.activity, `trace_id: ${ev.trace_id}`],
+            };
+          }
+          return next;
+        });
+        setError(errorText(ev.code));
         break;
       case "done":
         setFinishReason(ev.finish_reason);
@@ -135,13 +165,18 @@ export default function ChatPage() {
         void loadSessions();
       },
       onError: (err) => {
+        // 传输层失败同样落 assistant 气泡收口（固定文案 + trace_id 小字），
+        // 避免空转圈气泡让用户误以为仍在等待
         setStreaming(false);
-        setError(err.message);
+        setError(errorText(undefined));
         setMessages((prev) => {
           const next = [...prev];
           const last = next[next.length - 1];
           if (last?.streaming) {
-            next[next.length - 1] = { ...last, streaming: false };
+            next[next.length - 1] = {
+              ...last, text: errorText(undefined), streaming: false,
+              activity: [...last.activity, `trace_id: ${err.message}`],
+            };
           }
           return next;
         });

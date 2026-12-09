@@ -12,8 +12,12 @@ from agent.events import (
 from agent.llm import LLMPort, ScriptedLLM
 from agent.orchestrator import AgentPort, FitnessAgent
 
+# 采集智能化（2026-12-09 设计定稿）：安全扫描 / LLM 辅助层 / 状态机扩展
+from agent import intake, intake_llm, intake_safety  # noqa: F401
+
 __all__ = [
     "AgentEvent", "AgentPort", "FitnessAgent", "LLMPort", "ScriptedLLM",
     "TokenEvent", "ToolStartEvent", "ToolResultEvent", "ErrorEvent",
     "DoneEvent", "CancelledEvent", "HeartbeatEvent", "ReconnectEvent",
+    "intake", "intake_llm", "intake_safety",
 ]

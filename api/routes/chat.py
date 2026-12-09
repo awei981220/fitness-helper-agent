@@ -44,7 +44,8 @@ def _get_agent(request: Request) -> FitnessAgent:
             extract_memory_candidates=(
                 request.app.state.settings.memory_candidate_extraction),
             retriever=getattr(request.app.state, "retriever", None),
-            embedder=getattr(request.app.state, "embedder", None))
+            embedder=getattr(request.app.state, "embedder", None),
+            intake_llm=getattr(request.app.state, "intake_llm", None))
         request.app.state.agent = agent
     return agent
 
